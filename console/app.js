@@ -805,10 +805,19 @@ function Dispatch({ draft, data, onClose, reload }) {
   const [cwd, setCwd] = useState(draft.cwd || '');
   const [agent, setAgent] = useState('');
   const [mode, setMode] = useState('');
+  const [keep, setKeep] = useState(false);
+  const [session, setSession] = useState('');
+  const [open, setOpen] = useState(null); // sessions on the one picked machine
   const [more, setMore] = useState(Boolean(draft.cwd));
   const [busy, setBusy] = useState(false);
   const promptBox = useRef();
   useEffect(() => { dialog.current.showModal(); promptBox.current?.focus(); }, []);
+  const single = to.length === 1 ? to[0] : '';
+  useEffect(() => {
+    setSession(''); setOpen(null);
+    if (!single || !more) return;
+    api(`nodes/${single}/agents`).then((items) => setOpen(items)).catch(() => setOpen([]));
+  }, [single, more]);
   const toggle = (name) => setTo((list) => (list.includes(name) ? list.filter((x) => x !== name) : [...list, name]));
   const online = data.nodes.filter((n) => n.online).map((n) => n.name);
   const submit = async (e) => {
@@ -818,7 +827,9 @@ function Dispatch({ draft, data, onClose, reload }) {
     const body = { to, prompt, from: FROM_CONSOLE };
     if (title.trim()) body.title = title.trim();
     if (cwd.trim()) body.cwd = cwd.trim();
-    if (agent.trim()) {
+    if (keep) body.keep = true;
+    if (session && single) body.session = session;
+    if (agent.trim() && !body.session) {
       const [provider, ...model] = agent.trim().split('/');
       body.agent = { provider, ...(model.length ? { model: model.join('/') } : {}), ...(mode.trim() ? { mode: mode.trim() } : {}) };
     }
@@ -859,8 +870,17 @@ function Dispatch({ draft, data, onClose, reload }) {
           <div class="field"><div class="field-h"><label>工作目录</label><${Tip} k="工作目录" /></div><input class="input mono" placeholder="对方机器上的路径，默认 ~/fleet/work" value=${cwd} onInput=${(e) => setCwd(e.target.value)} /></div>
           <div class="field"><div class="field-h"><label>换 Agent</label></div><input class="input mono" placeholder="provider/model，默认用对方的" value=${agent} onInput=${(e) => setAgent(e.target.value)} /></div>
           <div class="field"><div class="field-h"><label>权限模式</label></div><input class="input mono" placeholder="换 Agent 时才用" value=${mode} onInput=${(e) => setMode(e.target.value)} disabled=${!agent.trim()} /></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><div class="field-h"><label>交给已有会话</label><span class="muted">${single ? '不选就新开一个' : '只派给一台时才能选'}</span></div>
+            <select class="input" value=${session} disabled=${!single || !open} onChange=${(e) => setSession(e.target.value)}>
+              <option value="">${single && !open ? '读取中…' : '新开会话'}</option>
+              ${(open || []).map((a) => html`<option value=${a.id}>${a.id.slice(0, 8)} · ${a.status} · ${a.name || a.cwd}</option>`)}
+            </select></div>
+          <div class="field"><div class="field-h"><label>干完后</label></div>
+            <label class="muted"><input type="checkbox" checked=${keep || Boolean(session)} disabled=${Boolean(session)} onChange=${(e) => setKeep(e.target.checked)} /> 保留会话，不归档（默认归档；已有会话一律保留）</label></div>
         </div>`
-        : html`<button type="button" class="linkish" onClick=${() => setMore(true)}>工作目录、换 Agent…</button>`}
+        : html`<button type="button" class="linkish" onClick=${() => setMore(true)}>工作目录、换 Agent、交给已有会话、不归档…</button>`}
       <footer class="dialog-f">
         <span class="muted">记录人：${FROM_CONSOLE}</span><span class="grow"></span>
         <button type="button" class="btn" onClick=${onClose}>取消</button>

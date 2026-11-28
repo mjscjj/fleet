@@ -4,7 +4,9 @@
   fleet join HUB --name NAME --agent PROVIDER/MODEL [--mode MODE]
   fleet leave
   fleet nodes                      who is in the fleet, online or not
-  fleet run NODE "task" [--wait]   send a task through the hub (use - to read stdin)
+  fleet run NODE "task" [--wait]   send a task through the hub (use - to read stdin);
+                                   --keep leaves the new agent open, --session ID hands it to one already open
+  fleet sessions NODE              agents open on that machine (to hand work to one of them)
   fleet reply ID "more" [--wait]   carry on the same task with the same agent
   fleet stop ID                    stop a task that is still running
   fleet ls [--to N] [--status S]   tasks sent through the hub
@@ -297,10 +299,21 @@ def cmd_run(args):
         task["agent"] = parse_agent(args.agent, args.mode)
     if args.cwd:
         task["cwd"] = args.cwd
-    created = call_hub(config, "POST", "/api/tasks", task)
-    print(f"#{created['id']} 已派给 {args.node}（{created['agent']}），记录：{created['path']}")
+    if args.keep:
+        task["keep"] = True
+    if args.session:
+        task["session"] = args.session
+    created = call_hub(config, "POST", "/api/tasks", task, timeout=90)  # finding a session asks the target
+    where = f"已有会话 {created['paseo_agent'][:8]}" if args.session else created['agent']
+    print(f"#{created['id']} 已派给 {args.node}（{where}），记录：{created['path']}")
     if args.wait:
         wait_for(config, created["id"])
+
+
+def cmd_sessions(args):
+    config = load_config()
+    for a in call_hub(config, "GET", f"/api/nodes/{args.node}/agents", timeout=90):
+        print(f"{a['id'][:8]}  {a.get('status') or '':<8} {a.get('provider') or '':<28} {a.get('name') or ''}  {a.get('cwd') or ''}")
 
 
 def cmd_reply(args):
@@ -375,7 +388,13 @@ def main():
     p.add_argument("--cwd", help="对方机器上的工作目录，默认 ~/fleet/work")
     p.add_argument("--from", dest="sender", help="记录里的派活人，默认本机名")
     p.add_argument("--wait", action="store_true", help="等到干完再返回")
+    p.add_argument("--keep", action="store_true", help="干完不归档对方 Paseo 里的会话（默认归档；用户明确要求才用）")
+    p.add_argument("--session", help="不新开会话，交给对方机器上已有的这个会话（id 或前缀，见 fleet sessions）；它在跑就等它这一轮结束再发，干完不归档")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("sessions", help="某台机器上开着的会话（交接给已有会话时挑一个）")
+    p.add_argument("node")
+    p.set_defaults(func=cmd_sessions)
 
     p = sub.add_parser("reply", help="对派出去的活追问（同一个 Agent 接着干）")
     p.add_argument("id")

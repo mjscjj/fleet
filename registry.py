@@ -270,13 +270,13 @@ def remove_node(name):
 # ---- task files ------------------------------------------------------------
 #
 # ---
-# id / title / from / to / agent / status / created / started / finished / rounds / cwd / paseo_agent
+# id / title / from / to / agent / status / created / started / finished / rounds / cwd / paseo_agent / batch / keep / handoff
 # ---
 # ## 任务        what was asked first
 # ## 往来        follow-ups and earlier results, oldest first (only after a reply)
 # ## 结果        the latest result
 
-FIELDS = ["id", "title", "from", "to", "agent", "status", "created", "started", "finished", "rounds", "cwd", "paseo_agent", "batch"]
+FIELDS = ["id", "title", "from", "to", "agent", "status", "created", "started", "finished", "rounds", "cwd", "paseo_agent", "batch", "keep", "handoff"]
 
 
 def tasks_dir():
@@ -383,6 +383,12 @@ def create_task(data):
     agent = data.get("agent") or node.get("agent") or {}
     if isinstance(agent, str):
         agent = parse_agent(agent)
+    session = (data.get("session") or "").strip()
+    if session:  # hand over to an agent already open on that machine
+        found = next((a for a in node_agents(target) if a["id"].startswith(session)), None)
+        if not found:
+            raise ValueError(f"{target} 上没有会话 {session}，先看 fleet sessions {target}")
+        session, agent = found["id"], parse_agent(found.get("provider") or "")
     task_id = next_id()
     title = (data.get("title") or prompt.splitlines()[0])[:60]
     folder = tasks_dir() / now().strftime("%Y-%m-%d")
@@ -392,6 +398,8 @@ def create_task(data):
         "id": task_id, "title": title, "from": data.get("from") or "unknown", "to": target,
         "agent": format_agent(agent), "status": "queued", "created": stamp(), "rounds": 1,
         "cwd": data.get("cwd") or node.get("cwd") or "", "prompt": prompt, "batch": data.get("batch") or "",
+        # An existing session is not ours to archive; a new one is archived when done unless asked to keep it.
+        "keep": "yes" if session or data.get("keep") else "", "handoff": "yes" if session else "", "paseo_agent": session,
     }
     with lock:
         write_task(path, meta)
@@ -525,6 +533,8 @@ def tidy(meta, node):
     ~/fleet/work project once nothing there is live. Replies still reach an
     archived agent; it comes back on its own."""
     agent_id = meta.get("paseo_agent")
+    if meta.get("keep"):
+        return
     try:
         agents = on_node(["ls", "--json"], node)
         mine = next((a for a in agents if a["id"] == agent_id), None)
@@ -617,6 +627,22 @@ def work(path, reply=None):
                 return
             log(f"task #{meta['id']} running on {meta['to']} as {agent_id}")
             event("running", meta["to"], int(meta["id"]), f"对方 Agent {agent_id[:8]} 开始干")
+        elif meta.get("handoff") and round_no == 1 and not meta.get("started"):
+            # A person's message would interrupt the running turn, so wait for the session to go idle.
+            while (on_node(["inspect", agent_id, "--json"], node).get("Status") or "").lower() == "running":
+                for _ in range(POLL_EVERY):
+                    time.sleep(1)
+                    if not owned(path, round_no):
+                        return
+            baseline = len(replies(agent_id, node))
+            on_node(["send", agent_id, "--no-wait", "--prompt",
+                     f"[机群任务 #{meta['id']}] 来自 {meta['from']}，交接给你接着干。\n\n{meta['prompt']}\n\n---\n"
+                     "干完后，最后一条消息写清楚结果：做了什么、产物在哪（路径或链接）、还有什么没做完。这段会原样记进任务记录。"], node, timeout=180)
+            with lock:
+                if owned(path, round_no):
+                    update_task(path, status="running", started=stamp())
+            log(f"task #{meta['id']} handed to {meta['to']} session {agent_id}")
+            event("running", meta["to"], int(meta["id"]), f"交给已有会话 {agent_id[:8]}")
         elif reply:
             baseline = len(replies(agent_id, node))
             # Replies only go to an idle agent, so the default delivery interrupts nothing.
