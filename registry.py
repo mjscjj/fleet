@@ -276,7 +276,7 @@ def remove_node(name):
 # ## 往来        follow-ups and earlier results, oldest first (only after a reply)
 # ## 结果        the latest result
 
-FIELDS = ["id", "title", "from", "to", "agent", "status", "created", "started", "finished", "rounds", "cwd", "paseo_agent", "batch", "keep", "handoff"]
+FIELDS = ["id", "title", "from", "to", "agent", "status", "created", "started", "finished", "rounds", "cwd", "paseo_agent", "batch", "keep", "handoff", "layout"]
 
 
 def tasks_dir():
@@ -316,21 +316,32 @@ def read_task(path):
         for line in head.splitlines():
             key, _, value = line.partition(":")
             meta[key.strip()] = value.strip()
-    # Only our headings split the body; the agent's own "## " lines stay where they are.
-    before, _, result = body.partition("\n## 结果\n")
-    task, _, history = before.partition("\n## 往来\n")
-    meta["prompt"] = task.split("## 任务\n", 1)[-1].strip()
-    meta["history"] = history.strip()
-    meta["result"] = result.strip()
+    # layout = line counts of 任务 / 往来, so a "## 结果" quoted inside them never splits the file.
+    counts = meta.pop("layout", "").split(",")
+    if len(counts) == 2 and all(c.isdigit() for c in counts):
+        lines, n_task, n_history = body.split("\n"), int(counts[0]), int(counts[1])
+        at = 2 + n_task + 1
+        meta["prompt"] = "\n".join(lines[2:2 + n_task]).strip()
+        meta["history"] = "\n".join(lines[at + 2:at + 2 + n_history]).strip() if n_history else ""
+        at += n_history + 3 if n_history else 0
+        meta["result"] = "\n".join(lines[at + 2:]).strip()
+    else:  # files written before layout existed
+        before, _, result = body.partition("\n## 结果\n")
+        task, _, history = before.partition("\n## 往来\n")
+        meta["prompt"] = task.split("## 任务\n", 1)[-1].strip()
+        meta["history"] = history.strip()
+        meta["result"] = result.strip()
     meta["path"] = str(path)
     return meta
 
 
 def write_task(path, meta):
-    lines = ["---"] + [f"{key}: {str(meta.get(key) or '').replace(chr(10), ' ')}" for key in FIELDS] + ["---"]
-    lines += ["## 任务", "", meta.get("prompt", "").strip(), ""]
-    if meta.get("history"):
-        lines += ["## 往来", "", meta["history"].strip(), ""]
+    prompt, history = (meta.get("prompt") or "").strip(), (meta.get("history") or "").strip()
+    layout = f"{len(prompt.split(chr(10)))},{len(history.split(chr(10))) if history else 0}"
+    lines = ["---"] + [f"{key}: {str(layout if key == 'layout' else meta.get(key) or '').replace(chr(10), ' ')}" for key in FIELDS] + ["---"]
+    lines += ["## 任务", "", prompt, ""]
+    if history:
+        lines += ["## 往来", "", history, ""]
     lines += ["## 结果", "", (meta.get("result") or NO_RESULT).strip(), ""]
     tmp = path.with_suffix(".tmp")
     tmp.write_text("\n".join(lines))
@@ -389,6 +400,7 @@ def create_task(data):
         if not found:
             raise ValueError(f"{target} 上没有会话 {session}，先看 fleet sessions {target}")
         session, agent = found["id"], parse_agent(found.get("provider") or "")
+        data = data | {"cwd": found.get("cwd") or data.get("cwd")}
     task_id = next_id()
     title = (data.get("title") or prompt.splitlines()[0])[:60]
     folder = tasks_dir() / now().strftime("%Y-%m-%d")
@@ -442,7 +454,8 @@ def stop_task(task_id):
     with lock:
         node = load_nodes().get(meta["to"])
     note = ""
-    if meta.get("paseo_agent"):
+    undelivered = meta.get("handoff") and not meta.get("started")  # the session's running turn is not ours to stop
+    if meta.get("paseo_agent") and not undelivered:
         if not node:
             note = "（这台机器已移出机群，没法停掉对方的 Agent，它可能还在跑）"
         else:
@@ -469,7 +482,10 @@ def list_tasks(query):
     words = (query.get("q") or [""])[0].lower()
     for path in task_files():
         meta = read_task(path)
-        if any(query.get(key) and meta.get(key) != query[key][0] for key in ("to", "from", "status", "batch")):
+        if any(query.get(key) and meta.get(key) != query[key][0] for key in ("to", "status", "batch")):
+            continue
+        sender = (query.get("from") or [""])[0]
+        if sender and meta.get("from") != sender and not meta.get("from", "").startswith(sender + "/"):
             continue
         if words and words not in " ".join(meta.get(k, "") for k in ("title", "prompt", "result", "history")).lower():
             continue
@@ -508,6 +524,8 @@ def on_node(args, node, timeout=120, route=None):
     """paseo against one machine. A direct address that stops answering (a Mac's
     VPN address moves between heartbeats) falls back to its pairing link via the
     relay; only when the connection itself failed, so nothing runs twice."""
+    if node.get("via") != "local" and not node.get("endpoint") and not node.get("pairing_url"):
+        raise RuntimeError(f"还不知道怎么连 {node.get('name')}（等它下次心跳带上 Paseo 地址或配对链接）")
     if node.get("via") == "direct" and node.get("pairing_url") and not dialable(node.get("endpoint")):
         if route is not None:
             route.append("relay")
@@ -536,7 +554,7 @@ def tidy(meta, node):
     if meta.get("keep"):
         return
     try:
-        agents = on_node(["ls", "--json"], node)
+        agents = on_node(["ls", "-g", "--background", "--json"], node)
         mine = next((a for a in agents if a["id"] == agent_id), None)
         workspace = mine and mine.get("workspaceId")
         if workspace and not any(a["workspaceId"] == workspace and a["id"] != agent_id for a in agents):
@@ -587,6 +605,21 @@ def finish(path, round_no, status, result):
         return True
 
 
+def wait_idle(path, round_no, agent_id, node):
+    """A person's message interrupts a running turn, so wait for the session to go idle.
+    False when the round was stopped or replaced meanwhile."""
+    while True:
+        try:
+            if (on_node(["inspect", agent_id, "--json"], node).get("Status") or "").lower() != "running":
+                return True
+        except Exception as error:  # a relay hiccup; try again next round
+            log(f"wait idle {agent_id[:8]}: {error}")
+        for _ in range(POLL_EVERY):
+            time.sleep(1)
+            if not owned(path, round_no):
+                return False
+
+
 def work(path, reply=None):
     meta = read_task(path)
     round_no = int(meta.get("rounds") or 1)
@@ -628,12 +661,8 @@ def work(path, reply=None):
             log(f"task #{meta['id']} running on {meta['to']} as {agent_id}")
             event("running", meta["to"], int(meta["id"]), f"对方 Agent {agent_id[:8]} 开始干")
         elif meta.get("handoff") and round_no == 1 and not meta.get("started"):
-            # A person's message would interrupt the running turn, so wait for the session to go idle.
-            while (on_node(["inspect", agent_id, "--json"], node).get("Status") or "").lower() == "running":
-                for _ in range(POLL_EVERY):
-                    time.sleep(1)
-                    if not owned(path, round_no):
-                        return
+            if not wait_idle(path, round_no, agent_id, node):
+                return
             baseline = len(replies(agent_id, node))
             on_node(["send", agent_id, "--no-wait", "--prompt",
                      f"[机群任务 #{meta['id']}] 来自 {meta['from']}，交接给你接着干。\n\n{meta['prompt']}\n\n---\n"
@@ -644,6 +673,11 @@ def work(path, reply=None):
             log(f"task #{meta['id']} handed to {meta['to']} session {agent_id}")
             event("running", meta["to"], int(meta["id"]), f"交给已有会话 {agent_id[:8]}")
         elif reply:
+            # A kept or handed-over session may be in use again since the last round.
+            if meta.get("keep") and not wait_idle(path, round_no, agent_id, node):
+                return
+            if meta.get("handoff") and not meta.get("started"):  # stopped before the handoff went out
+                reply = f"{meta['prompt']}\n\n---\n\n{reply}"
             baseline = len(replies(agent_id, node))
             # Replies only go to an idle agent, so the default delivery interrupts nothing.
             on_node(["send", agent_id, "--no-wait", "--prompt",

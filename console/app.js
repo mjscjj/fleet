@@ -606,6 +606,7 @@ function TaskDetail({ id, brief, data, act, back }) {
   if (!task) return html`<div class="split-detail"><${Empty}>加载中…<//></div>`;
 
   const done = DONE.has(task.status);
+  const canReply = done && Boolean(task.paseo_agent); // never dispatched → nothing to follow up with
   const span = taskSpan(task);
   const rounds = (task.history.match(/^### 追问/gm) || []).length;
   const send = async () => {
@@ -625,7 +626,7 @@ function TaskDetail({ id, brief, data, act, back }) {
         </div>
         <h1 class="task-title">${task.title}</h1>
         <div class="actions">
-          <button class="btn btn-s" disabled=${!done} title=${done ? '' : '还在干的活不能追问，先等或者叫停'} onClick=${() => box.current?.focus()}>追问</button>
+          <button class="btn btn-s" disabled=${!canReply} title=${canReply ? '' : done ? '没派出去，不能追问，用「再派一次」' : '还在干的活不能追问，先等或者叫停'} onClick=${() => box.current?.focus()}>追问</button>
           <button class="btn btn-s" disabled=${done} onClick=${() => act.stop(task)}>叫停</button><${Tip} k="叫停" />
           <button class="btn btn-s" onClick=${() => act.redo(task)}>再派一次…</button>
           <span class="grow"></span>
@@ -645,9 +646,9 @@ function TaskDetail({ id, brief, data, act, back }) {
         ${tab === 'raw' && html`<div class="subbar"><span class="mono muted">${task.path}</span><span class="grow"></span><button class="btn btn-s" onClick=${() => copy(task.text)}>复制全文</button></div><pre class="raw">${task.text}</pre>`}
       </div>
       <footer class="composer">
-        <textarea ref=${box} class="input" rows="2" placeholder=${done ? `追问 ${task.to} 上同一个 Agent（它记得上下文）  ⌘/Ctrl+Enter 发送` : '还在干，干完才能追问'} disabled=${!done || sending}
+        <textarea ref=${box} class="input" rows="2" placeholder=${canReply ? `追问 ${task.to} 上同一个 Agent（它记得上下文）  ⌘/Ctrl+Enter 发送` : done ? '没派出去，不能追问' : '还在干，干完才能追问'} disabled=${!canReply || sending}
           value=${reply} onInput=${(e) => setReply(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); }}></textarea>
-        <div class="composer-side"><${Tip} k="追问" /><button class="btn btn-primary btn-s" disabled=${!done || !reply.trim() || sending} onClick=${send}>${sending ? '发送中…' : '发送'}</button></div>
+        <div class="composer-side"><${Tip} k="追问" /><button class="btn btn-primary btn-s" disabled=${!canReply || !reply.trim() || sending} onClick=${send}>${sending ? '发送中…' : '发送'}</button></div>
       </footer>
     </div>
     <aside class="props">
@@ -748,8 +749,11 @@ function KbPage({ route }) {
   useEffect(() => { loadList(); }, []);
   useEffect(() => {
     setText(null); setDraft(null); setError(null);
-    api('kb/' + kbUrl(name)).then(setText).catch((e) => setError(e.message));
+    let live = true;
+    api('kb/' + kbUrl(name)).then((t) => live && setText(t)).catch((e) => live && setError(e.message));
+    return () => { live = false; };
   }, [name]);
+  const leave = (e) => { if (draft !== null && draft !== text && !confirm('有没保存的修改，放弃吗？')) e.preventDefault(); };
   const save = async () => {
     if (saving || draft === null || draft === text) return;
     setSaving(true);
@@ -766,7 +770,7 @@ function KbPage({ route }) {
       <${Panel} title="知识中心" count=${files.length} flush>
         ${Object.keys(groups).sort().map((dir) => html`
           ${dir && html`<div class="kb-dir">${dir}/</div>`}
-          ${groups[dir].map((f) => html`<a class=${'kb-file' + (f.path === name ? ' on' : '')} href=${'#/kb/' + kbUrl(f.path)}>
+          ${groups[dir].map((f) => html`<a class=${'kb-file' + (f.path === name ? ' on' : '')} href=${'#/kb/' + kbUrl(f.path)} onClick=${leave}>
             <span class="ellip">${dir ? f.path.slice(dir.length + 1) : f.path}</span><span class="grow"></span><span class="mono muted">${clock(ts(f.modified))}</span>
           </a>`)}`)}
       <//>
@@ -803,20 +807,24 @@ function Dispatch({ draft, data, onClose, reload }) {
   const [title, setTitle] = useState(draft.title || '');
   const [prompt, setPrompt] = useState(draft.prompt || '');
   const [cwd, setCwd] = useState(draft.cwd || '');
-  const [agent, setAgent] = useState('');
-  const [mode, setMode] = useState('');
-  const [keep, setKeep] = useState(false);
+  const [agent, setAgent] = useState(draft.agent || '');
+  const [mode, setMode] = useState(draft.mode || '');
+  const [keep, setKeep] = useState(Boolean(draft.keep));
   const [session, setSession] = useState('');
   const [open, setOpen] = useState(null); // sessions on the one picked machine
-  const [more, setMore] = useState(Boolean(draft.cwd));
+  const [openError, setOpenError] = useState('');
+  const [more, setMore] = useState(Boolean(draft.cwd || draft.agent || draft.keep));
   const [busy, setBusy] = useState(false);
   const promptBox = useRef();
   useEffect(() => { dialog.current.showModal(); promptBox.current?.focus(); }, []);
   const single = to.length === 1 ? to[0] : '';
   useEffect(() => {
-    setSession(''); setOpen(null);
+    setSession(''); setOpen(null); setOpenError('');
     if (!single || !more) return;
-    api(`nodes/${single}/agents`).then((items) => setOpen(items)).catch(() => setOpen([]));
+    let live = true;
+    api(`nodes/${single}/agents`).then((items) => live && setOpen(items))
+      .catch((e) => { if (live) { setOpen([]); setOpenError(e.message); } });
+    return () => { live = false; };
   }, [single, more]);
   const toggle = (name) => setTo((list) => (list.includes(name) ? list.filter((x) => x !== name) : [...list, name]));
   const online = data.nodes.filter((n) => n.online).map((n) => n.name);
@@ -826,7 +834,7 @@ function Dispatch({ draft, data, onClose, reload }) {
     setBusy(true);
     const body = { to, prompt, from: FROM_CONSOLE };
     if (title.trim()) body.title = title.trim();
-    if (cwd.trim()) body.cwd = cwd.trim();
+    if (cwd.trim() && !session) body.cwd = cwd.trim();
     if (keep) body.keep = true;
     if (session && single) body.session = session;
     if (agent.trim() && !body.session) {
@@ -867,12 +875,12 @@ function Dispatch({ draft, data, onClose, reload }) {
         <input class="input" value=${title} onInput=${(e) => setTitle(e.target.value)} />
       </div>
       ${more ? html`<div class="field-row">
-          <div class="field"><div class="field-h"><label>工作目录</label><${Tip} k="工作目录" /></div><input class="input mono" placeholder="对方机器上的路径，默认 ~/fleet/work" value=${cwd} onInput=${(e) => setCwd(e.target.value)} /></div>
-          <div class="field"><div class="field-h"><label>换 Agent</label></div><input class="input mono" placeholder="provider/model，默认用对方的" value=${agent} onInput=${(e) => setAgent(e.target.value)} /></div>
-          <div class="field"><div class="field-h"><label>权限模式</label></div><input class="input mono" placeholder="换 Agent 时才用" value=${mode} onInput=${(e) => setMode(e.target.value)} disabled=${!agent.trim()} /></div>
+          <div class="field"><div class="field-h"><label>工作目录</label><${Tip} k="工作目录" /></div><input class="input mono" placeholder=${session ? '用那个会话自己的目录' : '对方机器上的路径，默认 ~/fleet/work'} value=${session ? '' : cwd} disabled=${Boolean(session)} onInput=${(e) => setCwd(e.target.value)} /></div>
+          <div class="field"><div class="field-h"><label>换 Agent</label></div><input class="input mono" placeholder=${session ? '用那个会话自己的 Agent' : 'provider/model，默认用对方的'} value=${session ? '' : agent} disabled=${Boolean(session)} onInput=${(e) => setAgent(e.target.value)} /></div>
+          <div class="field"><div class="field-h"><label>权限模式</label></div><input class="input mono" placeholder="换 Agent 时才用" value=${session ? '' : mode} onInput=${(e) => setMode(e.target.value)} disabled=${Boolean(session) || !agent.trim()} /></div>
         </div>
         <div class="field-row">
-          <div class="field"><div class="field-h"><label>交给已有会话</label><span class="muted">${single ? '不选就新开一个' : '只派给一台时才能选'}</span></div>
+          <div class="field"><div class="field-h"><label>交给已有会话</label><span class=${openError ? 'bad' : 'muted'}>${openError ? '读不到会话：' + openError.slice(0, 60) : single ? '不选就新开一个' : '只派给一台时才能选'}</span></div>
             <select class="input" value=${session} disabled=${!single || !open} onChange=${(e) => setSession(e.target.value)}>
               <option value="">${single && !open ? '读取中…' : '新开会话'}</option>
               ${(open || []).map((a) => html`<option value=${a.id}>${a.id.slice(0, 8)} · ${a.status} · ${a.name || a.cwd}</option>`)}
@@ -910,7 +918,17 @@ function App() {
   const act = {
     reload,
     dispatch: (d) => setDraft(d),
-    redo: (t) => api('tasks/' + t.id).then((full) => setDraft({ to: [t.to], prompt: full.prompt, title: t.title, cwd: full.cwd })).catch((e) => toast(e.message, 'bad')),
+    redo: (t) => api('tasks/' + t.id).then((full) => {
+      const node = data.nodes.find((n) => n.name === t.to) || {};
+      const [, agent = '', mode = ''] = (full.agent || '').match(/^(\S+)(?: \((.+)\))?$/) || [];
+      const own = full.handoff !== 'yes'; // a handed-over session's agent and cwd were the session's, not a choice
+      setDraft({
+        to: [t.to], prompt: full.prompt, title: t.title,
+        cwd: own && full.cwd !== node.cwd ? full.cwd : '',
+        agent: own && agent !== agentText(node.agent) ? agent : '', mode: own && agent !== agentText(node.agent) ? mode : '',
+        keep: own && full.keep === 'yes',
+      });
+    }).catch((e) => toast(e.message, 'bad')),
     stop: async (t) => {
       if (!confirm(`叫停 #${t.id}（${t.to}）？\n\n${t.title}\n\n对方 Agent 会被停掉，已经做的改动不会回滚。`)) return;
       try { await api(`tasks/${t.id}/stop`, { method: 'POST', body: {} }); toast(`#${t.id} 已叫停`); reload(); } catch (e) { toast(e.message, 'bad'); }

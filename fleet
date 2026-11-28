@@ -114,7 +114,8 @@ def addresses():
 def gather(config):
     status = paseo_json(config, "status") or {}
     agents = paseo_json(config, "ls") or []
-    if config.get("pairing_server") != status.get("serverId"):
+    # Re-pair only for a daemon we can see; a status call that failed (daemon restarting) keeps the old link.
+    if status.get("serverId") and config.get("pairing_server") != status.get("serverId"):
         pair = paseo_json(config, "daemon", "pair") or {}
         config["pairing_url"], config["pairing_server"] = pair.get("url"), status.get("serverId")
         save_config(config)
@@ -222,7 +223,10 @@ def sender(config, explicit=None):
 def wait_for(config, task_id):
     while True:
         time.sleep(15)
-        task = call_hub(config, "GET", f"/api/tasks/{task_id}")
+        try:
+            task = call_hub(config, "GET", f"/api/tasks/{task_id}")
+        except SystemExit:  # the hub restarting or a blip; the task carries on, so keep waiting
+            continue
         if task["status"] in ("done", "failed", "stopped"):
             print(f"\n[{task['status']}]\n{task['result']}")
             return
@@ -250,7 +254,12 @@ def cmd_join(args):
     }
     (DATA / "work").mkdir(parents=True, exist_ok=True)
     save_config(config)
-    joined = call_hub(config, "POST", "/api/join", {"name": name, "node_id": config["node_id"], "info": gather(config)})
+    try:
+        joined = call_hub(config, "POST", "/api/join", {"name": name, "node_id": config["node_id"], "info": gather(config)})
+    except SystemExit:  # refused (e.g. the name is taken): keep this machine's old identity
+        if old:
+            save_config(old)
+        raise
     config["node_id"] = joined["node_id"]
     save_config(config)
     link_skill()
@@ -327,7 +336,7 @@ def cmd_reply(args):
 
 def cmd_stop(args):
     config = load_config()
-    task = call_hub(config, "POST", f"/api/tasks/{args.id}/stop", {})
+    task = call_hub(config, "POST", f"/api/tasks/{args.id}/stop", {}, timeout=150)  # the hub stops the agent before answering
     print(f"#{task['id']} {task['status']}")
 
 

@@ -433,6 +433,8 @@ select.input { padding-right: 4px; }
   .brand, .nav-foot, .nav > .grow { display: none; }
   .split-open { grid-template-columns: 1fr; }
   .split-open .split-list { display: none; }
+  .split-kb.split-open .split-list { display: block; max-height: 38vh; padding-right: 16px; } /* the file list is how you move around */
+  .panel { overflow-x: auto; } /* wide tables scroll instead of being cut off */
   .stats { gap: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
