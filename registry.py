@@ -237,14 +237,14 @@ def node_or_fail(name):
 
 def node_agents(name):
     """What is open in that machine's Paseo right now, fleet tasks or not."""
-    return paseo(["ls", "-g", "--json"], node_or_fail(name).get("endpoint"), timeout=60)
+    return on_node(["ls", "-g", "--json"], node_or_fail(name), timeout=60)
 
 
 def probe_node(name):
     node = node_or_fail(name)
     begun = time.time()
     try:
-        state = paseo(["status", "--json"], node.get("endpoint"), timeout=60)
+        state = on_node(["status", "--json"], node, timeout=60)
     except Exception as error:
         return {"ok": False, "ms": int((time.time() - begun) * 1000), "via": node.get("via"), "error": str(error)}
     return {"ok": True, "ms": int((time.time() - begun) * 1000), "via": node.get("via"),
@@ -429,7 +429,7 @@ def stop_task(task_id):
         return meta
     node = load_nodes().get(meta["to"]) or {}
     if meta.get("paseo_agent"):
-        paseo(["stop", meta["paseo_agent"]], node.get("endpoint"))
+        on_node(["stop", meta["paseo_agent"]], node)
     log(f"task #{task_id} stopped")
     event("stopped", meta["to"], int(task_id), "被叫停")
     stopped = update_task(path, status="stopped", finished=stamp(), result=(meta.get("result") if meta.get("result") != NO_RESULT else "") or "被叫停")
@@ -467,8 +467,20 @@ def paseo(args, endpoint, timeout=120):
     return json.loads(result.stdout) if result.stdout.strip().startswith(("{", "[")) else result.stdout
 
 
-def replies(agent_id, endpoint):
-    logs = paseo(["logs", agent_id, "--json"], endpoint)
+def on_node(args, node, timeout=120):
+    """paseo against one machine. A direct address that stops answering (a Mac's
+    VPN address moves between heartbeats) falls back to its pairing link via the
+    relay; only on "unreachable", so nothing runs twice."""
+    try:
+        return paseo(args, node.get("endpoint"), timeout)
+    except RuntimeError as error:
+        if node.get("via") != "direct" or not node.get("pairing_url") or "DAEMON_UNREACHABLE" not in str(error):
+            raise
+        return paseo(args, node["pairing_url"], timeout)
+
+
+def replies(agent_id, node):
+    logs = on_node(["logs", agent_id, "--json"], node)
     return [i["text"].strip() for i in logs.get("items", []) if i.get("type") == "assistant_message" and i.get("text", "").strip()]
 
 
@@ -477,22 +489,22 @@ def tidy(meta, node):
     (the whole workspace when the task was alone in it) and drop the shared
     ~/fleet/work project once nothing there is live. Replies still reach an
     archived agent; it comes back on its own."""
-    endpoint, agent_id = node.get("endpoint"), meta.get("paseo_agent")
+    agent_id = meta.get("paseo_agent")
     try:
-        agents = paseo(["ls", "--json"], endpoint)
+        agents = on_node(["ls", "--json"], node)
         mine = next((a for a in agents if a["id"] == agent_id), None)
         workspace = mine and mine.get("workspaceId")
         if workspace and not any(a["workspaceId"] == workspace and a["id"] != agent_id for a in agents):
-            paseo(["workspace", "archive", workspace], endpoint)
+            on_node(["workspace", "archive", workspace], node)
         else:
-            paseo(["archive", agent_id], endpoint)
+            on_node(["archive", agent_id], node)
         work_dir = node.get("cwd")
         busy = any(read_task(p).get("status") not in DONE and read_task(p).get("to") == meta["to"] and read_task(p).get("id") != meta["id"]
                    for p in task_files()[:200])
-        if work_dir and not busy and not any(w.get("cwd") == work_dir for w in paseo(["workspace", "ls", "--json"], endpoint)):
-            for project in paseo(["project", "ls", "--json"], endpoint):
+        if work_dir and not busy and not any(w.get("cwd") == work_dir for w in on_node(["workspace", "ls", "--json"], node)):
+            for project in on_node(["project", "ls", "--json"], node):
                 if project.get("path") == work_dir:
-                    paseo(["project", "delete", project["projectId"]], endpoint)
+                    on_node(["project", "delete", project["projectId"]], node)
     except Exception as error:
         log(f"task #{meta.get('id')} tidy failed: {error}")
         event("tidy_failed", meta.get("to"), int(meta.get("id") or 0), f"归档失败：{error}"[:300])
@@ -541,16 +553,16 @@ def work(path, reply=None):
             args += ["--provider", agent["provider"]] if agent.get("provider") else []
             args += ["--model", agent["model"]] if agent.get("model") else []
             args += ["--mode", mode.group(1)] if mode else []
-            agent_id = paseo(args + [prompt], endpoint, timeout=180)["agentId"]
+            agent_id = on_node(args + [prompt], node, timeout=180)["agentId"]
             baseline = 0
             update_task(path, status="running", started=stamp(), paseo_agent=agent_id)
             log(f"task #{meta['id']} running on {meta['to']} as {agent_id}")
             event("running", meta["to"], int(meta["id"]), f"对方 Agent {agent_id[:8]} 开始干")
         elif reply:
-            baseline = len(replies(agent_id, endpoint))
+            baseline = len(replies(agent_id, node))
             # Replies only go to an idle agent, so the default delivery interrupts nothing.
-            paseo(["send", agent_id, "--no-wait", "--prompt",
-                   f"[机群任务 #{meta['id']} 追问]\n\n{reply}\n\n---\n干完后最后一条消息照样写清楚结果。"], endpoint, timeout=180)
+            on_node(["send", agent_id, "--no-wait", "--prompt",
+                   f"[机群任务 #{meta['id']} 追问]\n\n{reply}\n\n---\n干完后最后一条消息照样写清楚结果。"], node, timeout=180)
         begun = time.time()
         while time.time() - begun < TASK_LIMIT:
             time.sleep(POLL_EVERY)
@@ -559,15 +571,14 @@ def work(path, reply=None):
             # Re-read the way in each round: a Mac on WiFi can change IP mid-task.
             with lock:
                 node = load_nodes().get(meta["to"]) or node
-            endpoint = node.get("endpoint")
             try:
-                state = paseo(["inspect", agent_id, "--json"], endpoint)
+                state = on_node(["inspect", agent_id, "--json"], node)
             except Exception as error:
                 log(f"task #{meta['id']} inspect failed: {error}")
                 continue
             status = (state.get("Status") or "").lower()
             if status in ("idle", "error", "closed"):
-                said = replies(agent_id, endpoint)
+                said = replies(agent_id, node)
                 fresh = len(said) > baseline if baseline is not None else bool(said)
                 # Idle with nothing new usually means this round has not started yet.
                 if status == "idle" and not fresh and time.time() - begun < SILENT_GRACE:
@@ -602,7 +613,7 @@ def task_logs(task_id, tail):
     if not meta.get("paseo_agent"):
         return {"items": [], "note": "还没派出去，没有过程"}
     node = node_or_fail(meta["to"])
-    return paseo(["logs", meta["paseo_agent"], "--json", "--tail", str(tail)], node.get("endpoint"), timeout=90)
+    return on_node(["logs", meta["paseo_agent"], "--json", "--tail", str(tail)], node, timeout=90)
 
 
 def resume():
