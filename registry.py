@@ -135,13 +135,13 @@ def watch_offline():
                              if time.time() - (n.get("last_seen") or 0) >= OFFLINE_AFTER)
     while True:
         time.sleep(30)
+        # Under the lock, so a heartbeat landing meanwhile cannot be reported as offline.
         with lock:
-            nodes = load_nodes()
-        for node in nodes.values():
-            quiet = time.time() - (node.get("last_seen") or 0) >= OFFLINE_AFTER
-            if quiet and node["name"] not in offline_noted:
-                offline_noted.add(node["name"])
-                event("offline", node["name"], text=f"{OFFLINE_AFTER // 60} 分钟没有心跳")
+            for node in load_nodes().values():
+                quiet = time.time() - (node.get("last_seen") or 0) >= OFFLINE_AFTER
+                if quiet and node["name"] not in offline_noted:
+                    offline_noted.add(node["name"])
+                    event("offline", node["name"], text=f"{OFFLINE_AFTER // 60} 分钟没有心跳")
 
 
 # ---- nodes ---------------------------------------------------------------
@@ -242,12 +242,13 @@ def node_agents(name):
 
 def probe_node(name):
     node = node_or_fail(name)
-    begun = time.time()
+    begun, route = time.time(), []
     try:
-        state = on_node(["status", "--json"], node, timeout=60)
+        state = on_node(["status", "--json"], node, timeout=60, route=route)
     except Exception as error:
         return {"ok": False, "ms": int((time.time() - begun) * 1000), "via": node.get("via"), "error": str(error)}
-    return {"ok": True, "ms": int((time.time() - begun) * 1000), "via": node.get("via"),
+    return {"ok": True, "ms": int((time.time() - begun) * 1000), "via": route[-1] if route else node.get("via"),
+            "fell_back": bool(route),
             "version": state.get("daemonVersion"), "server_id": state.get("serverId"),
             "providers": [p["provider"] for p in state.get("providers", []) if p.get("available")]}
 
@@ -430,9 +431,13 @@ def stop_task(task_id):
     node = load_nodes().get(meta["to"]) or {}
     if meta.get("paseo_agent"):
         on_node(["stop", meta["paseo_agent"]], node)
+    with lock:
+        current = read_task(path)
+        if current.get("status") in DONE:  # the worker got there while paseo stop ran
+            return current
+        stopped = update_task(path, status="stopped", finished=stamp(), result=(meta.get("result") if meta.get("result") != NO_RESULT else "") or "被叫停")
     log(f"task #{task_id} stopped")
     event("stopped", meta["to"], int(task_id), "被叫停")
-    stopped = update_task(path, status="stopped", finished=stamp(), result=(meta.get("result") if meta.get("result") != NO_RESULT else "") or "被叫停")
     if meta.get("paseo_agent"):
         threading.Thread(target=tidy, args=(stopped, node), daemon=True).start()
     return stopped
@@ -467,15 +472,20 @@ def paseo(args, endpoint, timeout=120):
     return json.loads(result.stdout) if result.stdout.strip().startswith(("{", "[")) else result.stdout
 
 
-def on_node(args, node, timeout=120):
+UNREACHABLE = ("Cannot connect to daemon", "DAEMON_UNREACHABLE", "DAEMON_NOT_RUNNING")
+
+
+def on_node(args, node, timeout=120, route=None):
     """paseo against one machine. A direct address that stops answering (a Mac's
     VPN address moves between heartbeats) falls back to its pairing link via the
-    relay; only on "unreachable", so nothing runs twice."""
+    relay; only when the connection itself failed, so nothing runs twice."""
     try:
         return paseo(args, node.get("endpoint"), timeout)
     except RuntimeError as error:
-        if node.get("via") != "direct" or not node.get("pairing_url") or "DAEMON_UNREACHABLE" not in str(error):
+        if node.get("via") != "direct" or not node.get("pairing_url") or not any(m in str(error) for m in UNREACHABLE):
             raise
+        if route is not None:
+            route.append("relay")
         return paseo(args, node["pairing_url"], timeout)
 
 
@@ -585,14 +595,22 @@ def work(path, reply=None):
                     continue
                 final = "done" if status == "idle" else "failed"
                 result = said[-1] if fresh else "（这一轮没有留下文字结果，去 Paseo 里看过程）"
-                update_task(path, status=final, finished=stamp(), result=result)
+                with lock:
+                    if read_task(path).get("status") == "stopped":  # stopped while we looked
+                        return
+                    update_task(path, status=final, finished=stamp(), result=result)
                 log(f"task #{meta['id']} {final}")
                 event(final, meta["to"], int(meta["id"]), result.strip().splitlines()[0][:200] if result.strip() else "")
                 tidy(meta | {"paseo_agent": agent_id}, node)
                 return
             current = "blocked" if state.get("PendingPermissions") else "running"
-            if read_task(path).get("status") != current:
-                update_task(path, status=current)
+            with lock:
+                before = read_task(path).get("status")
+                if before == "stopped":
+                    return
+                if before != current:
+                    update_task(path, status=current)
+            if before != current:
                 event(current, meta["to"], int(meta["id"]), "等审批" if current == "blocked" else "审批已处理，继续干")
         update_task(path, status="failed", finished=stamp(), result="超过 6 小时没有结束，中心不再等待；Agent 可能还在跑，去 Paseo 里看")
         event("failed", meta["to"], int(meta["id"]), "超过 6 小时没有结束")
@@ -706,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/kb" or url.path.startswith("/kb/"):
             # The old plain page moved into the console; keep its links working, relative so /fleet/ still works.
             rest = url.path[len("/kb"):].strip("/")
-            depth = rest.count("/") + 1 if rest else 0
+            depth = url.path.count("/") - 1
             self.send_response(302)
             self.send_header("Location", "../" * depth + "./#/kb" + (f"/{rest}" if rest else ""))
             self.send_header("Content-Length", "0")

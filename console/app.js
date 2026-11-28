@@ -6,8 +6,13 @@ import { marked } from './vendor/marked.js';
 // ---- 基础 -------------------------------------------------------------------
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-// Agent 写的结果里可能有 HTML，一律当文字显示。
-marked.use({ gfm: true, renderer: { html: ({ text }) => esc(text) } });
+// Agent 写的结果里可能有 HTML，一律当文字显示；脚本链接改成空链接。
+const UNSAFE_URL = /^\s*(javascript|vbscript|data):/i;
+marked.use({
+  gfm: true,
+  renderer: { html: ({ text }) => esc(text) },
+  walkTokens: (token) => { if ((token.type === 'link' || token.type === 'image') && UNSAFE_URL.test(token.href || '')) token.href = '#'; },
+});
 const md = (text) => ({ __html: marked.parse(text || '') });
 
 async function api(path, { method = 'GET', body, raw } = {}) {
@@ -104,7 +109,8 @@ const toast = (text, tone = 'ok') => toastSink({ text, tone, at: Date.now() });
 function parseHash() {
   const raw = location.hash.replace(/^#/, '') || '/';
   const [path, q = ''] = raw.split('?');
-  return { parts: path.split('/').filter(Boolean), query: Object.fromEntries(new URLSearchParams(q)) };
+  const parts = path.split('/').filter(Boolean).map((part) => { try { return decodeURIComponent(part); } catch { return part; } });
+  return { parts, query: Object.fromEntries(new URLSearchParams(q)) };
 }
 function href(path, query = {}) {
   const q = new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== '')).toString();
@@ -423,7 +429,7 @@ function NodeDetail({ node, data, tasks, act }) {
         <button class="btn btn-s btn-danger" onClick=${remove}>移出机群</button><${Tip} k="移出机群" />
       </div>
       ${probe && !probe.busy && html`<div class=${'probe ' + (probe.ok ? 'probe-ok' : 'probe-bad')}>
-        ${probe.ok ? html`连上了 · ${VIA[probe.via] || probe.via} · <b>${probe.ms} ms</b> · Paseo ${probe.version} · ${(probe.providers || []).join(' ')}` : html`连不上：${probe.error}`}
+        ${probe.ok ? html`连上了 · ${VIA[probe.via] || probe.via}${probe.fell_back ? '（直连不通，改走中转）' : ''} · <b>${probe.ms} ms</b> · Paseo ${probe.version} · ${(probe.providers || []).join(' ')}` : html`连不上：${probe.error}`}
       </div>`}
     </header>
     <${Tabs} value=${tab} onChange=${setTab} tabs=${[['info', '概况'], ['tasks', '任务', tasks.length], ['agents', '实时 Agent'], ['events', '事件', events.length]]} />
