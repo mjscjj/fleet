@@ -111,7 +111,10 @@ def list_events(query):
     limit = int(query.get("limit", ["300"])[0])
     wanted = {key: query[key][0] for key in ("node", "kind", "task") if query.get(key)}
     try:
-        lines = events_path().read_text().splitlines()
+        with events_path().open("rb") as source:
+            size = source.seek(0, os.SEEK_END)
+            source.seek(max(0, size - 2_000_000))  # the newest ~2 MB is far more than any page shows
+            lines = source.read().decode(errors="ignore").splitlines()[1 if size > 2_000_000 else 0:]
     except FileNotFoundError:
         return []
     items = []
@@ -428,17 +431,26 @@ def stop_task(task_id):
     meta = read_task(path)
     if meta.get("status") in DONE:
         return meta
-    node = load_nodes().get(meta["to"]) or {}
+    with lock:
+        node = load_nodes().get(meta["to"])
+    note = ""
     if meta.get("paseo_agent"):
-        on_node(["stop", meta["paseo_agent"]], node)
+        if not node:
+            note = "（这台机器已移出机群，没法停掉对方的 Agent，它可能还在跑）"
+        else:
+            try:
+                on_node(["stop", meta["paseo_agent"]], node)
+            except Exception as error:
+                note = f"（没停掉对方的 Agent，它可能还在跑：{error}）"[:400]
     with lock:
         current = read_task(path)
         if current.get("status") in DONE:  # the worker got there while paseo stop ran
             return current
-        stopped = update_task(path, status="stopped", finished=stamp(), result=(meta.get("result") if meta.get("result") != NO_RESULT else "") or "被叫停")
-    log(f"task #{task_id} stopped")
-    event("stopped", meta["to"], int(task_id), "被叫停")
-    if meta.get("paseo_agent"):
+        earlier = meta.get("result") if meta.get("result") != NO_RESULT else ""
+        stopped = update_task(path, status="stopped", finished=stamp(), result=(earlier or "被叫停") + note)
+    log(f"task #{task_id} stopped{note}")
+    event("stopped", meta["to"], int(task_id), "被叫停" + note)
+    if meta.get("paseo_agent") and node and not note:
         threading.Thread(target=tidy, args=(stopped, node), daemon=True).start()
     return stopped
 
@@ -472,6 +484,15 @@ def paseo(args, endpoint, timeout=120):
     return json.loads(result.stdout) if result.stdout.strip().startswith(("{", "[")) else result.stdout
 
 
+def dialable(endpoint):
+    host, _, port = (endpoint or "").rpartition(":")
+    try:
+        with socket.create_connection((host, int(port)), timeout=1.5):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 UNREACHABLE = ("Cannot connect to daemon", "DAEMON_UNREACHABLE", "DAEMON_NOT_RUNNING")
 
 
@@ -479,6 +500,10 @@ def on_node(args, node, timeout=120, route=None):
     """paseo against one machine. A direct address that stops answering (a Mac's
     VPN address moves between heartbeats) falls back to its pairing link via the
     relay; only when the connection itself failed, so nothing runs twice."""
+    if node.get("via") == "direct" and node.get("pairing_url") and not dialable(node.get("endpoint")):
+        if route is not None:
+            route.append("relay")
+        return paseo(args, node["pairing_url"], timeout)
     try:
         return paseo(args, node.get("endpoint"), timeout)
     except RuntimeError as error:
@@ -537,17 +562,34 @@ def start_worker(path, reply=None):
     threading.Thread(target=work, args=(path, reply), daemon=True).start()
 
 
+def owned(path, round_no):
+    """A worker owns its round until someone stops the task or a reply starts a new round."""
+    meta = read_task(path)
+    return meta.get("status") != "stopped" and int(meta.get("rounds") or 1) == round_no
+
+
+def finish(path, round_no, status, result):
+    """Write the end of a round, unless the round is no longer ours."""
+    with lock:
+        if not owned(path, round_no):
+            return False
+        update_task(path, status=status, finished=stamp(), result=result)
+        return True
+
+
 def work(path, reply=None):
     meta = read_task(path)
+    round_no = int(meta.get("rounds") or 1)
     try:
         with lock:
             node = load_nodes().get(meta["to"])
         if not node:
-            update_task(path, status="failed", finished=stamp(), result="目标机器已不在机群里")
+            if finish(path, round_no, "failed", "目标机器已不在机群里"):
+                event("failed", meta["to"], int(meta["id"]), "目标机器已不在机群里")
             return
         endpoint = node.get("endpoint")
         if node.get("via") == "relay" and not endpoint:
-            update_task(path, status="failed", finished=stamp(), result="还不知道怎么连这台机器（没有上报过配对链接）")
+            finish(path, round_no, "failed", "还不知道怎么连这台机器（没有上报过配对链接）")
             return
         agent_id = meta.get("paseo_agent")
         baseline = None  # assistant messages before this round; unknown when resuming after a restart
@@ -565,7 +607,14 @@ def work(path, reply=None):
             args += ["--mode", mode.group(1)] if mode else []
             agent_id = on_node(args + [prompt], node, timeout=180)["agentId"]
             baseline = 0
-            update_task(path, status="running", started=stamp(), paseo_agent=agent_id)
+            with lock:
+                stopped_early = not owned(path, round_no)
+                update_task(path, paseo_agent=agent_id, **({} if stopped_early else {"status": "running", "started": stamp()}))
+            if stopped_early:  # stopped while paseo run was still creating it
+                log(f"task #{meta['id']} stopped before it started; stopping {agent_id}")
+                on_node(["stop", agent_id], node)
+                tidy(meta | {"paseo_agent": agent_id}, node)
+                return
             log(f"task #{meta['id']} running on {meta['to']} as {agent_id}")
             event("running", meta["to"], int(meta["id"]), f"对方 Agent {agent_id[:8]} 开始干")
         elif reply:
@@ -575,9 +624,10 @@ def work(path, reply=None):
                    f"[机群任务 #{meta['id']} 追问]\n\n{reply}\n\n---\n干完后最后一条消息照样写清楚结果。"], node, timeout=180)
         begun = time.time()
         while time.time() - begun < TASK_LIMIT:
-            time.sleep(POLL_EVERY)
-            if read_task(path).get("status") == "stopped":
-                return
+            for _ in range(POLL_EVERY):  # wait in small steps: a stop or a new round frees us at once
+                time.sleep(1)
+                if not owned(path, round_no):
+                    return
             # Re-read the way in each round: a Mac on WiFi can change IP mid-task.
             with lock:
                 node = load_nodes().get(meta["to"]) or node
@@ -595,29 +645,27 @@ def work(path, reply=None):
                     continue
                 final = "done" if status == "idle" else "failed"
                 result = said[-1] if fresh else "（这一轮没有留下文字结果，去 Paseo 里看过程）"
-                with lock:
-                    if read_task(path).get("status") == "stopped":  # stopped while we looked
-                        return
-                    update_task(path, status=final, finished=stamp(), result=result)
+                if not finish(path, round_no, final, result):  # stopped or replied to while we looked
+                    return
                 log(f"task #{meta['id']} {final}")
                 event(final, meta["to"], int(meta["id"]), result.strip().splitlines()[0][:200] if result.strip() else "")
                 tidy(meta | {"paseo_agent": agent_id}, node)
                 return
             current = "blocked" if state.get("PendingPermissions") else "running"
             with lock:
-                before = read_task(path).get("status")
-                if before == "stopped":
+                if not owned(path, round_no):
                     return
+                before = read_task(path).get("status")
                 if before != current:
                     update_task(path, status=current)
             if before != current:
                 event(current, meta["to"], int(meta["id"]), "等审批" if current == "blocked" else "审批已处理，继续干")
-        update_task(path, status="failed", finished=stamp(), result="超过 6 小时没有结束，中心不再等待；Agent 可能还在跑，去 Paseo 里看")
-        event("failed", meta["to"], int(meta["id"]), "超过 6 小时没有结束")
+        if finish(path, round_no, "failed", "超过 6 小时没有结束，中心不再等待；Agent 可能还在跑，去 Paseo 里看"):
+            event("failed", meta["to"], int(meta["id"]), "超过 6 小时没有结束")
     except Exception as error:
-        update_task(path, status="failed", finished=stamp(), result=f"派活失败：{error}")
         log(f"task #{meta.get('id')} failed: {error}")
-        event("failed", meta.get("to"), int(meta.get("id") or 0), f"派活失败：{error}"[:300])
+        if finish(path, round_no, "failed", f"派活失败：{error}"):
+            event("failed", meta.get("to"), int(meta.get("id") or 0), f"派活失败：{error}"[:300])
     finally:
         with lock:
             running.discard(str(path))
@@ -654,12 +702,19 @@ def help_sections():
     return {k: "\n".join(v).strip() for k, v in sections.items()}
 
 
-def meta_info():
+def code_version():
     try:
-        version = subprocess.run(["git", "-C", str(HERE), "log", "-1", "--format=%h %cs"],
-                                 capture_output=True, text=True, timeout=5).stdout.strip()
+        return subprocess.run(["git", "-C", str(HERE), "log", "-1", "--format=%h %cs"],
+                              capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception:
-        version = ""
+        return ""
+
+
+VERSION = code_version()  # the code only changes with a restart
+
+
+def meta_info():
+    version = VERSION
     offset = now().utcoffset()
     return {"now": time.time(), "utc_offset": int(offset.total_seconds()) if offset else 0, "version": version,
             "home": str(HOME), "offline_after": OFFLINE_AFTER, "poll_every": POLL_EVERY, "task_limit": TASK_LIMIT,

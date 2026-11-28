@@ -6,12 +6,19 @@ import { marked } from './vendor/marked.js';
 // ---- 基础 -------------------------------------------------------------------
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-// Agent 写的结果里可能有 HTML，一律当文字显示；脚本链接改成空链接。
-const UNSAFE_URL = /^\s*(javascript|vbscript|data):/i;
+// Agent 写的结果里可能有 HTML，一律当文字显示。链接只放行 http(s)、mailto 和相对地址：
+// 先按浏览器的方式解码实体、去掉控制字符再看协议，jav&#x61;script: 这类写法也拦得住。
+const decoder = document.createElement('textarea');
+function safeUrl(href) {
+  decoder.innerHTML = href || '';
+  const plain = decoder.value.replace(/[\u0000-\u0020\u007f-\u009f]/g, '');
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(plain);
+  return !scheme || /^(https?|mailto)$/i.test(scheme[1]);
+}
 marked.use({
   gfm: true,
   renderer: { html: ({ text }) => esc(text) },
-  walkTokens: (token) => { if ((token.type === 'link' || token.type === 'image') && UNSAFE_URL.test(token.href || '')) token.href = '#'; },
+  walkTokens: (token) => { if ((token.type === 'link' || token.type === 'image') && !safeUrl(token.href)) token.href = '#'; },
 });
 const md = (text) => ({ __html: marked.parse(text || '') });
 
@@ -86,6 +93,7 @@ function taskSpan(t) {
   const end = ts(t.finished) || (DONE.has(t.status) ? null : serverNow());
   return start && end ? end - start : null;
 }
+const kbUrl = (path) => path.split('/').map(encodeURIComponent).join('/');
 const agentText = (a) => (a ? [a.provider, a.model].filter(Boolean).join('/') : '');
 
 async function copy(text) {
@@ -499,6 +507,15 @@ function TasksPage({ data, route, act }) {
   const q = route.query;
   const setQ = (patch) => go('/tasks' + (id ? '/' + id : ''), { ...q, ...patch });
   const [words, setWords] = useState(q.q || '');
+  const [hits, setHits] = useState(null); // 服务端搜到的编号；搜标题、原文、完整结果和往来
+  useEffect(() => {
+    if (!words.trim()) { setHits(null); return undefined; }
+    const timer = setTimeout(() => {
+      api(`tasks?limit=100000&q=${encodeURIComponent(words.trim())}`)
+        .then((found) => setHits({ words, ids: new Set(found.map((t) => String(t.id))) })).catch(() => {});
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [words, data.tasks.length]);
   const search = useRef();
   useEffect(() => {
     const key = (e) => {
@@ -510,7 +527,7 @@ function TasksPage({ data, route, act }) {
   }, [id, q]);
 
   const scoped = data.tasks.filter((t) => (!q.to || t.to === q.to) && (!q.from || t.from === q.from) && (!q.batch || t.batch === q.batch)
-    && (!words || `${t.title} ${t.result}`.toLowerCase().includes(words.toLowerCase())));
+    && (!words.trim() || (hits?.words === words ? hits.ids.has(String(t.id)) : `${t.title} ${t.result}`.toLowerCase().includes(words.trim().toLowerCase()))));
   const counts = groupBy(scoped, 'status');
   const shown = q.status ? counts[q.status] || [] : scoped;
   const froms = [...new Set(data.tasks.map((t) => t.from))].sort();
@@ -520,7 +537,7 @@ function TasksPage({ data, route, act }) {
     <div class="split-list">
       <section class="panel panel-flush">
         <div class="filters">
-          <input ref=${search} class="input search" placeholder="搜标题和结果  /" value=${words} onInput=${(e) => setWords(e.target.value)} />
+          <input ref=${search} class="input search" placeholder="搜标题、原文和结果  /" value=${words} onInput=${(e) => setWords(e.target.value)} />
           <select class="input" value=${q.to || ''} onChange=${(e) => setQ({ to: e.target.value })}>
             <option value="">全部机器</option>${data.nodes.map((n) => html`<option value=${n.name}>${n.name}</option>`)}
           </select>
@@ -731,12 +748,13 @@ function KbPage({ route }) {
   useEffect(() => { loadList(); }, []);
   useEffect(() => {
     setText(null); setDraft(null); setError(null);
-    api('kb/' + name).then(setText).catch((e) => setError(e.message));
+    api('kb/' + kbUrl(name)).then(setText).catch((e) => setError(e.message));
   }, [name]);
   const save = async () => {
+    if (saving || draft === null || draft === text) return;
     setSaving(true);
     try {
-      await api('kb/' + name, { method: 'PUT', raw: draft });
+      await api('kb/' + kbUrl(name), { method: 'PUT', raw: draft });
       setText(draft); setDraft(null); toast(`已保存 kb/${name}`); loadList();
     } catch (e) { toast(e.message, 'bad'); }
     setSaving(false);
@@ -748,7 +766,7 @@ function KbPage({ route }) {
       <${Panel} title="知识中心" count=${files.length} flush>
         ${Object.keys(groups).sort().map((dir) => html`
           ${dir && html`<div class="kb-dir">${dir}/</div>`}
-          ${groups[dir].map((f) => html`<a class=${'kb-file' + (f.path === name ? ' on' : '')} href=${'#/kb/' + f.path}>
+          ${groups[dir].map((f) => html`<a class=${'kb-file' + (f.path === name ? ' on' : '')} href=${'#/kb/' + kbUrl(f.path)}>
             <span class="ellip">${dir ? f.path.slice(dir.length + 1) : f.path}</span><span class="grow"></span><span class="mono muted">${clock(ts(f.modified))}</span>
           </a>`)}`)}
       <//>
