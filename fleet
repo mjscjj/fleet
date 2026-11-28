@@ -152,6 +152,11 @@ def parse_agent(text, mode):
     return agent
 
 
+def format_agent(agent):
+    text = "/".join(x for x in (agent.get("provider"), agent.get("model")) if x)
+    return text + (f" ({agent['mode']})" if agent.get("mode") else "")
+
+
 def link_skill():
     source = HERE / "skills" / "fleet"
     for folder in SKILL_DIRS:
@@ -222,24 +227,33 @@ def wait_for(config, task_id):
 
 
 def cmd_join(args):
+    # Anything left out keeps this machine's current setting, so a bare
+    # `fleet join` re-installs the heartbeat and skill links from this checkout.
     old = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    name, hub = args.name or old.get("name"), args.hub or old.get("hub")
+    if args.agent:
+        agent = parse_agent(args.agent, args.mode)
+    else:
+        agent = dict(old.get("agent") or {}) | ({"mode": args.mode} if args.mode else {})
+    if not (name and hub and agent.get("provider")):
+        fail("第一次加入要写全：fleet join <中心地址> --name <名字> --agent <provider/model>")
     config = {
-        "node_id": old.get("node_id") if old.get("name") == args.name else uuid.uuid4().hex,
-        "name": args.name,
-        "hub": args.hub.rstrip("/"),
-        "agent": parse_agent(args.agent, args.mode),
-        "labels": dict(label.split("=", 1) for label in args.label),
-        "paseo": args.paseo or find_paseo(),
+        "node_id": old.get("node_id") if old.get("name") == name else uuid.uuid4().hex,
+        "name": name,
+        "hub": hub.rstrip("/"),
+        "agent": agent,
+        "labels": dict(label.split("=", 1) for label in args.label) if args.label else old.get("labels", {}),
+        "paseo": args.paseo or (old.get("paseo") if old.get("paseo") and Path(old["paseo"]).exists() else find_paseo()),
         "path": PATH_HINTS,
     }
     (DATA / "work").mkdir(parents=True, exist_ok=True)
     save_config(config)
-    joined = call_hub(config, "POST", "/api/join", {"name": args.name, "node_id": config["node_id"], "info": gather(config)})
+    joined = call_hub(config, "POST", "/api/join", {"name": name, "node_id": config["node_id"], "info": gather(config)})
     config["node_id"] = joined["node_id"]
     save_config(config)
     link_skill()
     timer = install_timer()
-    print(f"{args.name} 已加入 {config['hub']}，中心连它的方式：{joined.get('via')}，默认 Agent：{args.agent}，心跳：{timer}")
+    print(f"{name} 已加入 {config['hub']}，中心连它的方式：{joined.get('via')}，默认 Agent：{format_agent(agent)}，心跳：{timer}，代码：{HERE}")
 
 
 def cmd_leave(args):
@@ -333,10 +347,10 @@ def main():
     parser = argparse.ArgumentParser(prog="fleet", description="机群：查看机器、派活、看记录")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("join", help="加入机群（再次执行同一个名字＝更新配置）")
-    p.add_argument("hub", help="中心地址，如 http://10.0.0.1:6780")
-    p.add_argument("--name", required=True)
-    p.add_argument("--agent", required=True, help="默认 Agent，provider/model，如 traecli/gpt-6.2-sol/high")
+    p = sub.add_parser("join", help="加入机群（再次执行＝更新配置，没写的项沿用本机现在的）")
+    p.add_argument("hub", nargs="?", help="中心地址，如 http://10.0.0.1:6780")
+    p.add_argument("--name")
+    p.add_argument("--agent", help="默认 Agent，provider/model，如 traecli/gpt-6.2-sol/high")
     p.add_argument("--mode", help="默认权限模式，如 bypass_permissions、full-access")
     p.add_argument("--label", action="append", default=[], help="k=v，可重复")
     p.add_argument("--paseo", help="paseo 命令的完整路径（不在常见位置时）")

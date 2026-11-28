@@ -8,13 +8,15 @@ default agent, writes the result back into the task file, and can carry on
 the same conversation (reply) or stop it.
 
 It also serves the knowledge base: a folder of Markdown files (kb/) every
-agent in the fleet reads and edits through the hub.
+agent in the fleet reads and edits through the hub; and the console
+(console/, static files, no build step) with the event stream behind it:
+joins, IP changes, nodes going offline, every task state change.
 
 Standard library only. Data lives in $FLEET_HOME (default ~/fleet).
 """
 
-import html
 import json
+import mimetypes
 import os
 import re
 import socket
@@ -28,6 +30,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+HERE = Path(__file__).resolve().parent
+CONSOLE = HERE / "console"
+HELP = HERE / "docs" / "help.md"
 HOME = Path(os.environ.get("FLEET_HOME", Path.home() / "fleet")).expanduser()
 PORT = int(os.environ.get("FLEET_PORT", "6780"))
 PASEO = os.environ.get("FLEET_PASEO", "paseo")
@@ -41,6 +46,7 @@ NO_RESULT = "（还没完成）"
 lock = threading.RLock()
 running = set()
 SELF_SERVER = None
+offline_noted = set()
 
 
 def now():
@@ -83,6 +89,59 @@ def kb_write(name, text):
     tmp.write_text(text)
     tmp.replace(path)
     return {"path": str(path.relative_to(kb_dir().resolve())), "size": len(text.encode())}
+
+# ---- events ----------------------------------------------------------------
+#
+# One JSON line per thing that happened, newest last: the console's 事件 page
+# and each machine's history. Nothing reads it back to decide anything.
+
+def events_path():
+    return HOME / "events.jsonl"
+
+
+def event(kind, node=None, task=None, text=""):
+    line = json.dumps({"ts": time.time(), "at": stamp(), "kind": kind, "node": node, "task": task, "text": text},
+                      ensure_ascii=False)
+    with lock:
+        with events_path().open("a") as out:
+            out.write(line + "\n")
+
+
+def list_events(query):
+    limit = int(query.get("limit", ["300"])[0])
+    wanted = {key: query[key][0] for key in ("node", "kind", "task") if query.get(key)}
+    try:
+        lines = events_path().read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    items = []
+    for line in reversed(lines):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if any(str(item.get(key)) != value for key, value in wanted.items()):
+            continue
+        items.append(item)
+        if len(items) >= limit:
+            break
+    return items
+
+
+def watch_offline():
+    """Note a machine going quiet once; its next heartbeat notes it coming back."""
+    with lock:
+        offline_noted.update(n["name"] for n in load_nodes().values()
+                             if time.time() - (n.get("last_seen") or 0) >= OFFLINE_AFTER)
+    while True:
+        time.sleep(30)
+        with lock:
+            nodes = load_nodes()
+        for node in nodes.values():
+            quiet = time.time() - (node.get("last_seen") or 0) >= OFFLINE_AFTER
+            if quiet and node["name"] not in offline_noted:
+                offline_noted.add(node["name"])
+                event("offline", node["name"], text=f"{OFFLINE_AFTER // 60} 分钟没有心跳")
 
 
 # ---- nodes ---------------------------------------------------------------
@@ -130,6 +189,14 @@ def direct_endpoint(info):
 
 
 def merge_report(node, info, direct):
+    name = node.get("name")
+    if node.get("last_seen"):
+        if (node.get("ips") or []) != (info.get("ips") or []):
+            event("ip", name, text=f"{', '.join(node.get('ips') or []) or '无'} → {', '.join(info.get('ips') or []) or '无'}")
+        if time.time() - node["last_seen"] >= OFFLINE_AFTER:
+            event("online", name, text="恢复心跳")
+    offline_noted.discard(name)
+    before = node.get("via")
     for key, value in info.items():
         if key not in ("node_id", "name", "joined_at"):
             node[key] = value
@@ -140,6 +207,8 @@ def merge_report(node, info, direct):
         node["endpoint"], node["via"] = direct, "direct"
     else:
         node["endpoint"], node["via"] = node.get("pairing_url"), "relay"
+    if before and before != node["via"]:
+        event("via", name, text=f"连法 {before} → {node['via']}")
     return node
 
 
@@ -158,6 +227,42 @@ def roster():
         return [public_node(n) for n in sorted(load_nodes().values(), key=lambda n: n["name"])]
 
 
+def node_or_fail(name):
+    with lock:
+        node = load_nodes().get(name)
+    if not node:
+        raise ValueError(f"没有叫 {name} 的机器")
+    return node
+
+
+def node_agents(name):
+    """What is open in that machine's Paseo right now, fleet tasks or not."""
+    return paseo(["ls", "-g", "--json"], node_or_fail(name).get("endpoint"), timeout=60)
+
+
+def probe_node(name):
+    node = node_or_fail(name)
+    begun = time.time()
+    try:
+        state = paseo(["status", "--json"], node.get("endpoint"), timeout=60)
+    except Exception as error:
+        return {"ok": False, "ms": int((time.time() - begun) * 1000), "via": node.get("via"), "error": str(error)}
+    return {"ok": True, "ms": int((time.time() - begun) * 1000), "via": node.get("via"),
+            "version": state.get("daemonVersion"), "server_id": state.get("serverId"),
+            "providers": [p["provider"] for p in state.get("providers", []) if p.get("available")]}
+
+
+def remove_node(name):
+    with lock:
+        nodes = load_nodes()
+        if name not in nodes:
+            raise ValueError(f"没有叫 {name} 的机器")
+        del nodes[name]
+        save_nodes(nodes)
+    event("removed", name, text="从中心移出，它的心跳会被拒绝，重新 fleet join 才回来")
+    return {"removed": name}
+
+
 # ---- task files ------------------------------------------------------------
 #
 # ---
@@ -167,7 +272,7 @@ def roster():
 # ## 往来        follow-ups and earlier results, oldest first (only after a reply)
 # ## 结果        the latest result
 
-FIELDS = ["id", "title", "from", "to", "agent", "status", "created", "started", "finished", "rounds", "cwd", "paseo_agent"]
+FIELDS = ["id", "title", "from", "to", "agent", "status", "created", "started", "finished", "rounds", "cwd", "paseo_agent", "batch"]
 
 
 def tasks_dir():
@@ -246,6 +351,22 @@ def format_agent(agent):
     return text + (f" ({agent['mode']})" if agent.get("mode") else "")
 
 
+def create_tasks(data):
+    """`to` may list several machines: one task each, tied by a shared batch."""
+    targets = data.get("to")
+    if not isinstance(targets, list):
+        return create_task(data)
+    targets = [t.strip() for t in targets if t and t.strip()]
+    if not targets or not (data.get("prompt") or "").strip():
+        raise ValueError("to 和 prompt 都要填")
+    with lock:
+        missing = [t for t in targets if t not in load_nodes()]
+    if missing:
+        raise ValueError(f"没有这些机器：{', '.join(missing)}")
+    batch = uuid.uuid4().hex[:6] if len(targets) > 1 else ""
+    return [create_task(data | {"to": target, "batch": batch}) for target in targets]
+
+
 def create_task(data):
     target = (data.get("to") or "").strip()
     prompt = (data.get("prompt") or "").strip()
@@ -266,11 +387,12 @@ def create_task(data):
     meta = {
         "id": task_id, "title": title, "from": data.get("from") or "unknown", "to": target,
         "agent": format_agent(agent), "status": "queued", "created": stamp(), "rounds": 1,
-        "cwd": data.get("cwd") or node.get("cwd") or "", "prompt": prompt,
+        "cwd": data.get("cwd") or node.get("cwd") or "", "prompt": prompt, "batch": data.get("batch") or "",
     }
     with lock:
         write_task(path, meta)
     log(f"task #{task_id} {meta['from']} -> {target}: {title}")
+    event("queued", target, task_id, f"{meta['from']} 派活：{title}")
     start_worker(path)
     return read_task(path)
 
@@ -293,6 +415,7 @@ def reply_task(task_id, data):
         earlier += f"\n\n### 追问 · {stamp()} · {data.get('from') or 'unknown'}\n\n{prompt}"
         update_task(path, history=earlier.strip(), result="", status="running", finished="", rounds=rounds + 1)
     log(f"task #{task_id} reply from {data.get('from')}")
+    event("reply", meta["to"], int(task_id), f"{data.get('from') or 'unknown'} 追问（第 {rounds + 1} 轮）")
     start_worker(path, reply=prompt)
     return read_task(path)
 
@@ -308,6 +431,7 @@ def stop_task(task_id):
     if meta.get("paseo_agent"):
         paseo(["stop", meta["paseo_agent"]], node.get("endpoint"))
     log(f"task #{task_id} stopped")
+    event("stopped", meta["to"], int(task_id), "被叫停")
     stopped = update_task(path, status="stopped", finished=stamp(), result=(meta.get("result") if meta.get("result") != NO_RESULT else "") or "被叫停")
     if meta.get("paseo_agent"):
         threading.Thread(target=tidy, args=(stopped, node), daemon=True).start()
@@ -317,9 +441,12 @@ def stop_task(task_id):
 def list_tasks(query):
     items = []
     limit = int(query.get("limit", ["50"])[0])
+    words = (query.get("q") or [""])[0].lower()
     for path in task_files():
         meta = read_task(path)
-        if any(query.get(key) and meta.get(key) != query[key][0] for key in ("to", "from", "status")):
+        if any(query.get(key) and meta.get(key) != query[key][0] for key in ("to", "from", "status", "batch")):
+            continue
+        if words and words not in " ".join(meta.get(k, "") for k in ("title", "prompt", "result", "history")).lower():
             continue
         for key in ("prompt", "history"):
             meta.pop(key, None)
@@ -368,6 +495,7 @@ def tidy(meta, node):
                     paseo(["project", "delete", project["projectId"]], endpoint)
     except Exception as error:
         log(f"task #{meta.get('id')} tidy failed: {error}")
+        event("tidy_failed", meta.get("to"), int(meta.get("id") or 0), f"归档失败：{error}"[:300])
 
 
 def start_worker(path, reply=None):
@@ -417,6 +545,7 @@ def work(path, reply=None):
             baseline = 0
             update_task(path, status="running", started=stamp(), paseo_agent=agent_id)
             log(f"task #{meta['id']} running on {meta['to']} as {agent_id}")
+            event("running", meta["to"], int(meta["id"]), f"对方 Agent {agent_id[:8]} 开始干")
         elif reply:
             baseline = len(replies(agent_id, endpoint))
             # Replies only go to an idle agent, so the default delivery interrupts nothing.
@@ -427,6 +556,10 @@ def work(path, reply=None):
             time.sleep(POLL_EVERY)
             if read_task(path).get("status") == "stopped":
                 return
+            # Re-read the way in each round: a Mac on WiFi can change IP mid-task.
+            with lock:
+                node = load_nodes().get(meta["to"]) or node
+            endpoint = node.get("endpoint")
             try:
                 state = paseo(["inspect", agent_id, "--json"], endpoint)
             except Exception as error:
@@ -443,18 +576,33 @@ def work(path, reply=None):
                 result = said[-1] if fresh else "（这一轮没有留下文字结果，去 Paseo 里看过程）"
                 update_task(path, status=final, finished=stamp(), result=result)
                 log(f"task #{meta['id']} {final}")
+                event(final, meta["to"], int(meta["id"]), result.strip().splitlines()[0][:200] if result.strip() else "")
                 tidy(meta | {"paseo_agent": agent_id}, node)
                 return
             current = "blocked" if state.get("PendingPermissions") else "running"
             if read_task(path).get("status") != current:
                 update_task(path, status=current)
+                event(current, meta["to"], int(meta["id"]), "等审批" if current == "blocked" else "审批已处理，继续干")
         update_task(path, status="failed", finished=stamp(), result="超过 6 小时没有结束，中心不再等待；Agent 可能还在跑，去 Paseo 里看")
+        event("failed", meta["to"], int(meta["id"]), "超过 6 小时没有结束")
     except Exception as error:
         update_task(path, status="failed", finished=stamp(), result=f"派活失败：{error}")
         log(f"task #{meta.get('id')} failed: {error}")
+        event("failed", meta.get("to"), int(meta.get("id") or 0), f"派活失败：{error}"[:300])
     finally:
         with lock:
             running.discard(str(path))
+
+
+def task_logs(task_id, tail):
+    path = find_task(task_id)
+    if not path:
+        raise ValueError("没有这个任务")
+    meta = read_task(path)
+    if not meta.get("paseo_agent"):
+        return {"items": [], "note": "还没派出去，没有过程"}
+    node = node_or_fail(meta["to"])
+    return paseo(["logs", meta["paseo_agent"], "--json", "--tail", str(tail)], node.get("endpoint"), timeout=90)
 
 
 def resume():
@@ -465,56 +613,28 @@ def resume():
 
 # ---- http ----------------------------------------------------------------
 
-STATUS_LABELS = {"queued": "排队", "running": "进行中", "blocked": "等审批", "done": "完成", "failed": "失败", "stopped": "已叫停"}
-
-PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<meta http-equiv=refresh content=30><title>机群</title><style>
-body{font:14px/1.5 -apple-system,"PingFang SC",sans-serif;margin:24px auto;max-width:1180px;padding:0 16px;color:#171717}
-h2{font-size:15px;margin:28px 0 8px}table{border-collapse:collapse;width:100%}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #eee;vertical-align:top}th{color:#666;font-weight:500}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}.on{background:#16a34a}.off{background:#c9c9c9}
-.muted{color:#8f8f8f}.chip{padding:1px 8px;border-radius:999px;background:#f2f2f2;font-size:12px}
-.done{background:#edf3ec;color:#2b6e46}.failed{background:#fdebec;color:#a8302b}.running,.blocked{background:#e7f3f8;color:#2b6a8f}
-a{color:#2383e2;text-decoration:none}pre{white-space:pre-wrap;background:#fafafa;padding:12px;border-radius:8px}
-nav a{margin-right:12px}</style><nav><a href='/'>机群</a><a href='/kb'>知识中心</a></nav>"""
+def help_sections():
+    """docs/help.md, one `## key` section per ⓘ in the console."""
+    sections, key = {}, None
+    for line in HELP.read_text().splitlines():
+        if line.startswith("## "):
+            key = line[3:].strip()
+            sections[key] = []
+        elif key:
+            sections[key].append(line)
+    return {k: "\n".join(v).strip() for k, v in sections.items()}
 
 
-def render_index(query):
-    rows = []
-    for n in roster():
-        labels = " ".join(f"{k}={v}" for k, v in (n.get("labels") or {}).items())
-        rows.append(
-            f"<tr><td><span class='dot {'on' if n['online'] else 'off'}'></span>{html.escape(n['name'])}</td>"
-            f"<td>{html.escape(format_agent(n.get('agent') or {}))}</td><td>{html.escape(n.get('via') or '')}</td>"
-            f"<td class=muted>{html.escape(', '.join(n.get('ips') or []))}</td><td class=muted>{html.escape(labels)}</td>"
-            f"<td class=muted>{html.escape(n.get('last_seen_at') or '从未')}</td><td>{n.get('running', '')}</td></tr>")
-    tasks = []
-    for t in list_tasks(query):
-        status = t.get("status", "")
-        tasks.append(
-            f"<tr><td><a href='/tasks/{t['id']}'>#{t['id']}</a></td><td class=muted>{html.escape(t.get('created', ''))}</td>"
-            f"<td>{html.escape(t.get('from', ''))} → <a href='/?to={html.escape(t.get('to', ''))}'>{html.escape(t.get('to', ''))}</a></td>"
-            f"<td>{html.escape(t.get('title', ''))}</td><td><a class='chip {status}' href='/?status={status}'>{STATUS_LABELS.get(status, status)}</a></td></tr>")
-    filters = " · ".join(f"{k}={v[0]}" for k, v in query.items() if k in ("to", "from", "status"))
-    return (PAGE + "<h2>机器</h2><table><tr><th>名字</th><th>默认 Agent</th><th>连法</th><th>IP</th><th>标签</th><th>最近心跳</th><th>在跑</th></tr>"
-            + "".join(rows) + "</table>"
-            + f"<h2>派活 {('· 筛选 ' + html.escape(filters) + ' <a href=/>清除</a>') if filters else ''}</h2>"
-            + "<table><tr><th>编号</th><th>时间</th><th>谁 → 谁</th><th>任务</th><th>状态</th></tr>" + "".join(tasks) + "</table>")
-
-
-def render_task(task_id):
-    path = find_task(task_id)
-    if not path:
-        return None
-    return PAGE + f"<p class=muted>{html.escape(str(path))}</p><pre>{html.escape(path.read_text())}</pre>"
-
-
-def render_kb(name):
-    path = kb_path(name)
-    if not path.exists():
-        return None
-    files = "".join(f"<li><a href='/kb/{html.escape(f['path'])}'>{html.escape(f['path'])}</a> <span class=muted>{f['modified']}</span></li>" for f in kb_list())
-    return PAGE + f"<h2>{html.escape(str(path.relative_to(kb_dir().resolve())))}</h2><pre>{html.escape(path.read_text())}</pre><h2>全部文件</h2><ul>{files}</ul>"
+def meta_info():
+    try:
+        version = subprocess.run(["git", "-C", str(HERE), "log", "-1", "--format=%h %cs"],
+                                 capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        version = ""
+    offset = now().utcoffset()
+    return {"now": time.time(), "utc_offset": int(offset.total_seconds()) if offset else 0, "version": version,
+            "home": str(HOME), "offline_after": OFFLINE_AFTER, "poll_every": POLL_EVERY, "task_limit": TASK_LIMIT,
+            "self": next((n["name"] for n in load_nodes().values() if n.get("via") == "local"), None)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -533,28 +653,58 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(length) or b"{}")
 
+    def static(self, rel):
+        target = (CONSOLE / rel).resolve()
+        if CONSOLE.resolve() not in target.parents or not target.is_file():
+            return self.send(404, "not found", "text/plain")
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", (mimetypes.guess_type(target.name)[0] or "application/octet-stream") + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
+        try:
+            return self.route_get()
+        except ValueError as error:
+            self.send(400, {"error": str(error)})
+        except Exception as error:
+            self.send(502, {"error": str(error)})
+
+    def route_get(self):
         url = urlparse(self.path)
         query = parse_qs(url.query)
-        if url.path == "/":
-            return self.send(200, render_index(query), "text/html")
-        match = re.fullmatch(r"/tasks/(\d+)", url.path)
+        if url.path in ("/", "/index.html"):
+            return self.static("index.html")
+        if url.path.startswith("/console/"):
+            return self.static(url.path[len("/console/"):])
+        if url.path == "/api/meta":
+            return self.send(200, meta_info())
+        if url.path == "/api/help":
+            return self.send(200, help_sections())
+        if url.path == "/api/events":
+            return self.send(200, list_events(query))
+        match = re.fullmatch(r"/api/nodes/([^/]+)/agents", url.path)
         if match:
-            page = render_task(match.group(1))
-            return self.send(200, page, "text/html") if page else self.send(404, "没有这个任务", "text/plain")
+            return self.send(200, node_agents(match.group(1)))
+        match = re.fullmatch(r"/api/tasks/(\d+)/logs", url.path)
+        if match:
+            return self.send(200, task_logs(match.group(1), int(query.get("tail", ["300"])[0])))
         if url.path == "/kb" or url.path.startswith("/kb/"):
-            try:
-                page = render_kb(url.path[3:])
-            except ValueError as error:
-                return self.send(400, str(error), "text/plain")
-            return self.send(200, page, "text/html") if page else self.send(404, "没有这个文件", "text/plain")
+            # The old plain page moved into the console; keep its links working, relative so /fleet/ still works.
+            rest = url.path[len("/kb"):].strip("/")
+            depth = rest.count("/") + 1 if rest else 0
+            self.send_response(302)
+            self.send_header("Location", "../" * depth + "./#/kb" + (f"/{rest}" if rest else ""))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if url.path == "/api/kb":
             return self.send(200, kb_list())
         if url.path.startswith("/api/kb/"):
-            try:
-                path = kb_path(url.path[len("/api/kb/"):])
-            except ValueError as error:
-                return self.send(400, {"error": str(error)})
+            path = kb_path(url.path[len("/api/kb/"):])
             return self.send(200, path.read_text(), "text/markdown") if path.exists() else self.send(404, {"error": "没有这个文件"})
         if url.path == "/api/nodes":
             return self.send(200, roster())
@@ -577,7 +727,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/leave":
                 return self.leave(data)
             if path == "/api/tasks":
-                return self.send(201, create_task(data))
+                return self.send(201, create_tasks(data))
+            match = re.fullmatch(r"/api/nodes/([^/]+)/(probe|remove)", path)
+            if match:
+                name, action = match.groups()
+                return self.send(200, probe_node(name) if action == "probe" else remove_node(name))
             match = re.fullmatch(r"/api/tasks/(\d+)/(reply|stop)", path)
             if match:
                 task_id, action = match.groups()
@@ -597,6 +751,7 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 written = kb_write(path[len("/api/kb/"):], text)
             log(f"kb written: {written['path']}")
+            event("kb", text=f"改了 {written['path']}（{written['size']} 字节）")
             self.send(200, written)
         except ValueError as error:
             self.send(400, {"error": str(error)})
@@ -618,6 +773,7 @@ class Handler(BaseHTTPRequestHandler):
             nodes[name] = merge_report(node, info, direct)
             save_nodes(nodes)
         log(f"joined: {name}")
+        event("join", name, text=f"加入，连法 {node.get('via')}" if not known else f"重新 join，连法 {node.get('via')}")
         self.send(200, public_node(node) | {"node_id": node["node_id"]})
 
     def heartbeat(self, data):
@@ -640,6 +796,8 @@ class Handler(BaseHTTPRequestHandler):
                 del nodes[key]
             save_nodes(nodes)
         log(f"left: {gone}")
+        for name in gone:
+            event("leave", name, text="fleet leave")
         self.send(200, {"removed": gone})
 
 
@@ -658,6 +816,7 @@ def main():
     kb_dir().mkdir(parents=True, exist_ok=True)
     SELF_SERVER = own_server_id()
     resume()
+    threading.Thread(target=watch_offline, daemon=True).start()
     log(f"fleet registry on :{PORT}, data in {HOME}, self {SELF_SERVER}")
     DualStackServer(("::", PORT), Handler).serve_forever()
 

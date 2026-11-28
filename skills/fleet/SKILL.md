@@ -11,7 +11,7 @@ description: 机群协作：查看机群里有哪些机器、把活派给别的�
 
 - `fleet nodes`：有哪些机器、在不在线、默认 Agent、标签、在跑几个
 - `fleet ls`（可加 `--to dev3`、`--status running`）、`fleet show <编号>`：派活记录、来回追问和结果
-- 页面：中心的 6780 端口（地址见 `~/.config/fleet/node.json` 的 `hub`）
+- 后台：https://jarvisx.bytedance.net/fleet/ ，或中心的 6780 端口（地址见 `~/.config/fleet/node.json` 的 `hub`）
 
 ## 派活
 
