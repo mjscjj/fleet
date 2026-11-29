@@ -148,10 +148,18 @@ def configure(conn, session, offered, model=None, mode=None):
     if model:
         listed = [m.get("modelId") for m in (offered.get("models") or {}).get("availableModels") or []]
         model_opt = option("model")
+        # Some agents (Cursor) name models with parameters: `claude-opus-5-5[context=300k,…]`.
+        # A bare name picks the one variant that starts with it.
+        variants = [v for v in (values(model_opt) if model_opt else listed) if v and v.startswith(model + "[")]
         if model in listed:
             conn.request("session/set_model", {"sessionId": session, "modelId": model})
         elif model_opt and model in values(model_opt):
             set_option(model_opt, model)
+        elif len(variants) == 1:
+            if model_opt:
+                set_option(model_opt, variants[0])
+            else:
+                conn.request("session/set_model", {"sessionId": session, "modelId": variants[0]})
         else:
             base, _, effort = model.rpartition("/")
             effort_opt = option("effort", "reasoning_effort", "thought_level")

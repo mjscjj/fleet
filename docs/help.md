@@ -42,7 +42,7 @@ runner 由系统保持常驻：Linux 上 cron 每 2 分钟确认一次，Mac 上
 runner 在这台机器上找到的 Agent，写法是 `后端:provider`：
 
 - **paseo:…**：这台机器的 Paseo 能开的（在本机调 Paseo，不经中转）。会话在 Paseo App 里也能看到、接手。
-- **acp:…**：runner 用 ACP 协议直接起的 CLI（TRAE CLI 自带；Claude Code、Codex 要先 `fleet acp-install` 装适配器）。不需要 Paseo。
+- **acp:…**：runner 用 ACP 协议直接起的 CLI（TRAE CLI、Cursor CLI 自带；Claude Code、Codex 要先 `fleet acp-install` 装适配器）。不需要 Paseo。Cursor 要免审批就写 `--mode force`。
 
 派活时 `--agent acp:claude/claude-opus-5` 这样指定，不写就用这台机器的默认 Agent。模型名各家写法不同，以这台机器上 CLI 自己列出的为准。
 

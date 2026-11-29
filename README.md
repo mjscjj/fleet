@@ -77,9 +77,9 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
 Agent 写成 `[后端:]provider/model`，比如 `traecli/gpt-6.1-sol/high`、`acp:claude/claude-opus-5`、`acp:codex/gpt-6.1-sol[high]`。不写后端时，装了 Paseo 的机器用 `paseo`，否则用 `acp`。
 
 - **paseo**：runner 在本机调 `paseo` 命令开会话，会话在 Paseo App 里也看得到、能接手。provider 和模型名按 `paseo provider models <provider>` 写。
-- **acp**：runner 自己起 ACP Agent，每一轮一个进程，会话记录在 `~/fleet/runner/acp/`。内置三种：`traecli`（`traecli acp serve`）、`claude`（`claude-agent-acp`）、`codex`（`codex-acp`）；后两个用 `fleet acp-install` 装（要 npm）。别的 ACP Agent 在 `node.json` 里加 `"acp": {"gemini": ["gemini", "--experimental-acp"]}`。
+- **acp**：runner 自己起 ACP Agent，每一轮一个进程，会话记录在 `~/fleet/runner/acp/`。内置四种：`traecli`（`traecli acp serve`）、`cursor`（`cursor-agent acp`）、`claude`（`claude-agent-acp`）、`codex`（`codex-acp`）。TRAE CLI 和 Cursor CLI 自带 ACP，装好登录就能用；Claude Code 和 Codex 要用 `fleet acp-install` 装适配器（要 npm）。Cursor 没有“从不询问”的权限模式，派活时写 `--mode force` 会给它加上 `--force`，否则每条命令都要审批。别的 ACP Agent 在 `node.json` 里加 `"acp": {"gemini": ["gemini", "--experimental-acp"]}`。
 
-模型和权限模式用 Agent 自己报的选项设置：模型名在它的模型列表里就直接用；否则把结尾的 `/high`、`[high]` 当推理强度。每台机器能用哪些 Agent 看 `fleet nodes --json` 里的 `agents`，或后台的「可用 Agent」。
+模型和权限模式用 Agent 自己报的选项设置：模型名在它的模型列表里就直接用；Cursor 这类带参数的模型名（`gpt-5.6-sol[context=272k,…]`）只写前半段，唯一匹配到的那个就用；否则把结尾的 `/high`、`[high]` 当推理强度。账号没开通的模型，Agent 会直接回一句提示（Cursor 是 “Check your settings to continue”），换一个就行。每台机器能用哪些 Agent 看 `fleet nodes --json` 里的 `agents`，或后台的「可用 Agent」。
 
 中心不运行 Agent、也不决定用哪个：默认 Agent 是每台机器 `fleet join --agent` 定的，派活时可以 `--agent` 换。
 

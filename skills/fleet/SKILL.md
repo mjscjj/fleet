@@ -28,7 +28,7 @@ fleet run <机器> "任务" --agent acp:claude/claude-opus-5 --mode bypassPermis
 fleet show <编号> / fleet answer <编号> <选项>   # 活卡在审批上时看选项、替它回答
 ```
 
-干完默认收掉对方这次新开的会话。用户明确要求留着时才加 `--keep`。换 Agent 时先 `fleet nodes --json` 看那台机器的 `agents`（能用哪些），模型名以那台机器 CLI 列出的为准。
+干完默认收掉对方这次新开的会话。用户明确要求留着时才加 `--keep`。换 Agent 时先 `fleet nodes --json` 看那台机器的 `agents`（能用哪些），模型名以那台机器 CLI 列出的为准；Cursor（`acp:cursor/<模型>`）要免审批写 `--mode force`。
 
 **交接**：把手上的活交给另一台机器上的 Agent 接着干（本机干了一半放到远端，或者远端干完拿回本机）。默认新开会话（`fleet run`）；用户点名要交给某个已经开着的会话时，先 `fleet sessions <机器>` 找到它，再用 `--session`。那个会话在跑的话，会等它这一轮结束再发，不打断它；已有会话一律不收。交接内容写清楚：目标、做到哪了、关键结论和没走通的路、相关文件或链接在哪、下一步干什么、怎么算做完。
 

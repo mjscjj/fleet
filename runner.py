@@ -59,7 +59,12 @@ ACP_AGENTS = {
     "traecli": ["traecli", "acp", "serve"],
     "claude": ["claude-agent-acp"],
     "codex": ["codex-acp"],
+    "cursor": ["cursor-agent", "acp"],
 }
+# CLIs with no "never ask" mode of their own: what to add to the command line for
+# mode `force`, so a fleet task does not stop on every command it runs.
+ACP_FORCE = {"cursor": ["--force"]}
+FORCE_MODES = ("force", "yolo")
 
 
 def code_version():
@@ -420,12 +425,18 @@ class AcpLocal:
     def available(self):
         return [p for p, cmd in self.commands.items() if shutil.which(cmd[0], path=self.env.get("PATH"))]
 
-    def command(self, provider):
+    def command(self, provider, mode=None):
         cmd = self.commands.get(provider)
         found = cmd and shutil.which(cmd[0], path=self.env.get("PATH"))
         if not found:
             raise RuntimeError(f"这台机器没有 {provider} 的 ACP 命令（{' '.join(cmd or ['?'])}）；装了再试，或换一个 Agent")
-        return [found] + cmd[1:]
+        force = ACP_FORCE.get(provider, []) if mode in FORCE_MODES else []
+        return [found] + force + cmd[1:]
+
+    @staticmethod
+    def session_mode(mode):
+        """`force` is handled on the command line; the session keeps its default mode."""
+        return None if mode in FORCE_MODES else mode
 
     def path(self, session):
         return self.dir / (re.sub(r"[^A-Za-z0-9_.-]", "_", session) + ".json")
@@ -448,8 +459,8 @@ class AcpLocal:
             if self.live.get(turn.record["id"]) is turn:
                 del self.live[turn.record["id"]]
 
-    def open(self, provider, cwd, turn):
-        return acp.Connection(self.command(provider), cwd, self.env, on_update=turn.update, on_permission=turn.permission,
+    def open(self, provider, cwd, turn, mode=None):
+        return acp.Connection(self.command(provider, mode), cwd, self.env, on_update=turn.update, on_permission=turn.permission,
                               stderr=open(STATE / "acp-agents.log", "a"))
 
     def start(self, prompt, title, cwd, agent, label):
@@ -457,12 +468,12 @@ class AcpLocal:
         record = {"provider": agent.get("provider"), "agent": agent, "cwd": cwd, "title": title, "label": label,
                   "created": stamp(), "items": []}
         turn = Turn(self, record)
-        conn = self.open(agent.get("provider"), cwd, turn)
+        conn = self.open(agent.get("provider"), cwd, turn, agent.get("mode"))
         try:
             acp.initialize(conn)
             offered = conn.request("session/new", {"cwd": cwd, "mcpServers": []})
             record["id"] = offered["sessionId"]
-            record["missed"] = acp.configure(conn, record["id"], offered, agent.get("model"), agent.get("mode"))
+            record["missed"] = acp.configure(conn, record["id"], offered, agent.get("model"), self.session_mode(agent.get("mode")))
         except Exception:
             conn.close()
             raise
@@ -478,13 +489,13 @@ class AcpLocal:
             raise RuntimeError("这个会话还在跑，等它这一轮结束")
         turn = Turn(self, record)
         turn.loading = True
-        conn = self.open(record["provider"], record["cwd"], turn)
+        agent = record.get("agent") or {}
+        conn = self.open(record["provider"], record["cwd"], turn, agent.get("mode"))
         try:
             acp.initialize(conn)
             offered = conn.request("session/load", {"sessionId": session, "cwd": record["cwd"], "mcpServers": []})
             turn.loading = False
-            agent = record.get("agent") or {}
-            acp.configure(conn, session, offered, agent.get("model"), agent.get("mode"))
+            acp.configure(conn, session, offered, agent.get("model"), self.session_mode(agent.get("mode")))
         except Exception:
             conn.close()
             raise

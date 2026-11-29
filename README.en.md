@@ -63,9 +63,9 @@ Upgrade: on the hub `git -C ~/.local/fleet pull && systemctl --user restart flee
 An agent is `[backend:]provider/model`, e.g. `traecli/gpt-6.1-sol/high`, `acp:claude/claude-opus-5`, `acp:codex/gpt-6.1-sol[high]`. Without a backend, a machine with Paseo uses `paseo`, otherwise `acp`.
 
 - **paseo**: the runner calls the local `paseo` CLI. Sessions also show up in the Paseo app.
-- **acp**: the runner starts the agent itself, one process per turn; session records live in `~/fleet/runner/acp/`. Built in: `traecli` (`traecli acp serve`), `claude` (`claude-agent-acp`) and `codex` (`codex-acp`). The last two install with `fleet acp-install` (needs npm). Add others in `node.json`, e.g. `"acp": {"gemini": ["gemini", "--experimental-acp"]}`.
+- **acp**: the runner starts the agent itself, one process per turn; session records live in `~/fleet/runner/acp/`. Built in: `traecli` (`traecli acp serve`), `cursor` (`cursor-agent acp`), `claude` (`claude-agent-acp`) and `codex` (`codex-acp`). TRAE CLI and Cursor CLI speak ACP themselves; Claude Code and Codex need `fleet acp-install` (needs npm). Cursor has no never-ask mode: `--mode force` adds its `--force`, otherwise every command waits for approval. Add others in `node.json`, e.g. `"acp": {"gemini": ["gemini", "--experimental-acp"]}`.
 
-Model and permission mode are set from what the agent itself offers: a model name it lists is used as is; otherwise a trailing `/high` or `[high]` is taken as the reasoning effort. `fleet nodes --json` (`agents`) shows what each machine can run.
+Model and permission mode are set from what the agent itself offers: a model name it lists is used as is; for parameterised names (Cursor's `gpt-5.6-sol[context=272k,…]`) a bare `gpt-5.6-sol` picks the one variant that matches; otherwise a trailing `/high` or `[high]` is taken as the reasoning effort. `fleet nodes --json` (`agents`) shows what each machine can run.
 
 The hub runs no agent and picks none. Each machine's default comes from its own `fleet join --agent`, and `--agent` on `fleet run` overrides it.
 
