@@ -221,7 +221,7 @@ def cmd_join(args):
         agent.setdefault("backend", "paseo" if paseo else "acp")
     if not (name and hub and agent.get("provider")):
         fail("第一次加入要写全：fleet join <中心地址> --name <名字> --agent <provider/model>")
-    config = {key: value for key, value in old.items() if key in ("pairing_url", "pairing_server", "acp")} | {
+    config = {key: value for key, value in old.items() if key in ("acp",)} | {
         "node_id": old.get("node_id") if old.get("name") == name else uuid.uuid4().hex,
         "name": name,
         "hub": hub.rstrip("/"),
@@ -280,7 +280,7 @@ def cmd_nodes(args):
         agent = n.get("agent") or {}
         me = " ← 本机" if n["name"] == config["name"] else ""
         state = "在线" if n.get("online") else "离线"
-        way = ("runner" if n.get("runner_online") else "runner 断") if n.get("runner") else n.get("via") or "-"
+        way = "runner" if n.get("runner_online") else "runner 断"
         labels = " ".join(f"{k}={v}" for k, v in (n.get("labels") or {}).items())
         print(f"{n['name']:<10} {state}  {format_agent(agent).split(' (')[0]:<34} {way:<8} 在跑 {n.get('running', 0)}  {labels}{me}")
 

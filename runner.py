@@ -534,23 +534,12 @@ def gather(config, backends=None):
     acp_backend = (backends or {}).get("acp")
     if acp_backend:
         agents += [f"acp:{p}" for p in acp_backend.available()]
-    # Pairing info stays in the heartbeat while hubs that dial machines are still around.
-    if status.get("serverId") and config.get("pairing_server") != status.get("serverId"):
-        try:
-            pair = paseo.call(["daemon", "pair", "--json"], timeout=60)
-            config["pairing_url"], config["pairing_server"] = pair.get("url"), status.get("serverId")
-            save_json(CONFIG, config)
-        except Exception:
-            pass
     return {
         "hostname": socket.gethostname(),
         "platform": f"{platform.system()} {platform.machine()}",
         "ips": addresses(),
-        "listen": status.get("listen"),
-        "server_id": status.get("serverId"),
         "paseo_version": status.get("daemonVersion"),
         "providers": [p["provider"] for p in status.get("providers", []) if p.get("available")],
-        "pairing_url": config.get("pairing_url"),
         "agent": config.get("agent"),
         "agents": agents,
         **({"runner": VERSION} if backends else {}),  # only the runner itself says it is there

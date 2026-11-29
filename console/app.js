@@ -52,9 +52,9 @@ const STATUS = {
 };
 const STATUS_ORDER = ['running', 'blocked', 'failed', 'done', 'stopped', 'queued'];
 const DONE = new Set(['done', 'failed', 'stopped']);
-const VIA = { local: '本机', direct: '直连', relay: '中转', runner: '主动连', 'runner-off': 'runner 断' };
-// 有 runner 的机器自己来中心取活，不再看中心怎么连它。
-const way = (n) => (n.runner ? (n.runner_online ? 'runner' : 'runner-off') : n.via);
+const VIA = { runner: '主动连', 'runner-off': 'runner 断' };
+// 每台机器的 runner 自己来中心取活；最近 90 秒没来就是断了。
+const way = (n) => (n.runner_online ? 'runner' : 'runner-off');
 const EVENT = {
   join: '加入', leave: '离开', removed: '移出', online: '上线', offline: '离线', ip: 'IP 变化', via: '连法变化',
   queued: '派活', running: '开干', blocked: '等审批', done: '完成', failed: '失败', stopped: '叫停',
@@ -454,15 +454,13 @@ function NodeDetail({ node, data, tasks, act }) {
         <button class="btn btn-primary btn-s" disabled=${!node.online} onClick=${() => act.dispatch({ to: [node.name] })}>派活给它</button>
         <button class="btn btn-s" onClick=${runProbe} disabled=${probe?.busy}>${probe?.busy ? '连接中…' : '测连通'}</button><${Tip} k="测连通" />
         <button class="btn btn-s" onClick=${() => copy(joinCmd)} title=${joinCmd}>复制加入命令</button>
-        ${node.runner && html`<button class="btn btn-s" onClick=${upgrade}>升级 runner</button><${Tip} k="升级" />`}
+        <button class="btn btn-s" onClick=${upgrade}>升级 runner</button><${Tip} k="升级" />
         <span class="grow"></span>
         <button class="btn btn-s btn-danger" onClick=${remove}>移出机群</button><${Tip} k="移出机群" />
       </div>
       ${probe && !probe.busy && html`<div class=${'probe ' + (probe.ok ? 'probe-ok' : 'probe-bad')}>
         ${probe.ok
-          ? probe.via === 'runner'
-            ? html`连上了 · fleet runner ${probe.version} · <b>${probe.ms} ms</b> · Paseo ${probe.paseo_version || '无'} · ${(probe.agents || []).join(' ')}`
-            : html`连上了 · ${VIA[probe.via] || probe.via}${probe.fell_back ? '（直连不通，改走中转）' : ''} · <b>${probe.ms} ms</b> · Paseo ${probe.version} · ${(probe.providers || []).join(' ')}`
+          ? html`连上了 · fleet runner ${probe.version} · <b>${probe.ms} ms</b> · Paseo ${probe.paseo_version || '无'} · ${(probe.agents || []).join(' ')}`
           : html`连不上：${probe.error}`}
       </div>`}
     </header>
@@ -477,16 +475,12 @@ function NodeDetail({ node, data, tasks, act }) {
         <${KV} rows=${[
           ['默认 Agent', html`<${Mono}>${agentText(a)}<//>`, '机器'],
           ['权限模式', a.mode && html`<${Mono}>${a.mode}<//>`],
-          ['连法', node.runner
-            ? html`<${Via} via=${way(node)} /> <span class="mono muted">fleet runner ${node.runner} · ${node.runner_online ? (node.polled_ago != null ? `${node.polled_ago} 秒前来取过活` : '连着') : '最近没来取活'}</span>`
-            : html`<${Via} via=${node.via} /> <span class="mono muted">${node.via === 'relay' ? '配对链接（不展示）' : node.endpoint || '本机 daemon'}</span>`, '连法'],
+          ['连法', html`<${Via} via=${way(node)} /> <span class="mono muted">fleet runner ${node.runner || '没装'} · ${node.runner_online ? (node.polled_ago != null ? `${node.polled_ago} 秒前来取过活` : '连着') : '最近没来取活'}</span>`, '连法'],
           ['可用 Agent', (node.agents || []).length ? node.agents.map((p) => html`<span class="label">${p}</span>`) : html`<span class="muted">没有 runner 上报</span>`, '可用 Agent'],
-          ['Paseo 监听', html`<${Mono}>${node.listen}<//>`],
           ['IP', (node.ips || []).map((ip) => html`<div class="mono">${ip}</div>`)],
           ['平台', node.platform],
           ['主机名', html`<${Mono}>${node.hostname}<//>`],
           ['Paseo 版本', html`<${Mono}>${node.paseo_version}<//>`],
-          ['server_id', html`<${Mono}>${node.server_id}<//>`],
           ['可用 CLI', (node.providers || []).length ? node.providers.map((p) => html`<span class="label">${p}</span>`) : html`<span class="muted">心跳里没有（Paseo 没报）</span>`],
           ['标签', labels(node.labels)],
           ['工作目录', html`<${Mono}>${node.cwd}<//>`, '工作目录'],
