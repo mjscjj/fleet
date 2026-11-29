@@ -776,11 +776,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, code, body, kind="application/json"):
         data = (json.dumps(body, ensure_ascii=False) if kind == "application/json" else body).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", f"{kind}; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", f"{kind}; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the caller hung up, e.g. a runner killed mid-poll; commands it never acknowledged go out again
+
 
     def body(self):
         length = int(self.headers.get("Content-Length") or 0)
