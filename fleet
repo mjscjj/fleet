@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """fleet: one command on every machine of the fleet.
 
-  fleet join HUB --name NAME --agent [BACKEND:]PROVIDER/MODEL [--mode MODE] [--token T]
-                                   join, and keep a runner going on this machine
+  fleet join HUB --name NAME --agent [BACKEND:]PROVIDER/MODEL [--mode MODE] [--token T] [--with-paseo]
+                                   join, and keep a runner going on this machine (--with-paseo also
+                                   installs and starts Paseo, so sessions show up in the Paseo app)
   fleet leave
   fleet nodes                      who is in the fleet, online or not
   fleet run NODE "task" [--wait]   send a task through the hub (use - to read stdin);
@@ -28,6 +29,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -49,6 +51,8 @@ CRON_TAGS = ("# fleet-runner", "# fleet-report")
 LAUNCHD = Path.home() / "Library" / "LaunchAgents" / "com.fleet.runner.plist"
 OLD_LAUNCHD = Path.home() / "Library" / "LaunchAgents" / "com.fleet.report.plist"
 ADAPTER_PACKAGES = ["@agentclientprotocol/claude-agent-acp", "@agentclientprotocol/codex-acp"]
+PASEO_DIR = Path.home() / ".local" / "share" / "fleet" / "paseo"
+NODE_FOR_PASEO = (20, 11)  # its launcher uses `node --disable-warning`
 
 
 def fail(message):
@@ -234,7 +238,11 @@ def cmd_join(args):
     # `fleet join` re-installs the runner and skill links from this checkout.
     old = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
     name, hub = args.name or old.get("name"), args.hub or old.get("hub")
+    if not (name and hub):
+        fail("第一次加入要写全：fleet join <中心地址> --name <名字> --agent <provider/model>")
     paseo = args.paseo or (old.get("paseo") if old.get("paseo") and Path(old["paseo"]).exists() else find_paseo())
+    if args.with_paseo:
+        paseo = install_paseo(old)
     if args.agent:
         agent = parse_agent(args.agent, args.mode, default_backend="paseo" if paseo else "acp")
     else:
@@ -242,7 +250,7 @@ def cmd_join(args):
         agent.setdefault("backend", "paseo" if paseo else "acp")
     if not (name and hub and agent.get("provider")):
         fail("第一次加入要写全：fleet join <中心地址> --name <名字> --agent <provider/model>")
-    config = {key: value for key, value in old.items() if key in ("acp",)} | {
+    config = {key: value for key, value in old.items() if key in ("acp", "paseo_managed")} | {
         "node_id": old.get("node_id") if old.get("name") == name else uuid.uuid4().hex,
         "name": name,
         "hub": hub.rstrip("/"),
@@ -253,6 +261,8 @@ def cmd_join(args):
     }
     if args.token or old.get("token"):
         config["token"] = args.token or old["token"]
+    if args.with_paseo:
+        config["paseo_managed"] = True  # the runner starts the daemon again whenever it is down
     (DATA / "work").mkdir(parents=True, exist_ok=True)
     save_config(config)
     try:
@@ -269,6 +279,8 @@ def cmd_join(args):
         link_skill()
     service = "没装（--no-service）" if args.no_service else install_service()
     print(f"{name} 已加入 {config['hub']}，默认 Agent：{format_agent(agent)}，runner：{service}，代码：{HERE}")
+    if args.with_paseo:
+        print(f"Paseo：{paseo}（后台进程由 runner 照看）。要在手机 Paseo App 里看这台机器的会话：{paseo} daemon pair --relay")
 
 
 def cmd_leave(args):
@@ -401,6 +413,46 @@ def cmd_upgrade(args):
         print(f"{name}：已通知{'' if done.get('online') else '（它现在没连着，连上后会升级）'}")
 
 
+def install_paseo(config):
+    """Paseo from npm into fleet's own folder (no global npm prefix needed), then its
+    daemon started. Returns the paseo binary. The runner keeps the daemon running."""
+    env = runner.shell_env(config)
+    try:
+        version = subprocess.run(["node", "--version"], capture_output=True, text=True, env=env).stdout.strip()
+    except FileNotFoundError:
+        version = ""
+    found = tuple(int(x) for x in re.findall(r"\d+", version)[:2])
+    if len(found) < 2 or found < NODE_FOR_PASEO:
+        fail(f"装 Paseo 要 Node.js {'.'.join(map(str, NODE_FOR_PASEO))} 以上（这台：{version or '没有 node'}）")
+    PASEO_DIR.mkdir(parents=True, exist_ok=True)
+    print("正在装 Paseo（npm，约一分钟）…", flush=True)
+    if subprocess.run(["npm", "install", "--prefix", str(PASEO_DIR), "--no-audit", "--no-fund", "@getpaseo/cli"], env=env).returncode != 0:
+        fail("npm install @getpaseo/cli 没成功")
+    binary = PASEO_DIR / "node_modules" / ".bin" / "paseo"
+    started = subprocess.run([str(binary), "daemon", "start"], capture_output=True, text=True, env=env, timeout=660)
+    if started.returncode != 0:
+        fail(f"Paseo 装好了，但后台进程没起来：{(started.stderr or started.stdout).strip()[:300]}")
+    register_trae(binary, env)
+    return str(binary)
+
+
+def register_trae(binary, env):
+    """Paseo finds Claude Code, Codex, Cursor and the like by itself, but not TRAE CLI:
+    add it (as the ACP agent it is) when this machine has it and Paseo does not."""
+    from shutil import which
+    trae = which("traecli", path=env.get("PATH"))
+    path = Path(env.get("PASEO_HOME") or Path.home() / ".paseo") / "config.json"
+    if not trae or not path.exists():
+        return
+    config = json.loads(path.read_text())
+    providers = config.setdefault("agents", {}).setdefault("providers", {})
+    if "traecli" in providers:
+        return
+    providers["traecli"] = {"extends": "acp", "label": "TRAE CLI", "command": [trae, "acp", "serve"]}
+    path.write_text(json.dumps(config, ensure_ascii=False, indent=2))
+    subprocess.run([str(binary), "reload"], capture_output=True, env=env, timeout=60)
+
+
 def cmd_acp_install(args):
     ADAPTERS.mkdir(parents=True, exist_ok=True)
     env = runner.shell_env(json.loads(CONFIG.read_text()) if CONFIG.exists() else {})
@@ -423,6 +475,7 @@ def main():
     p.add_argument("--token", help="中心设了令牌时要填")
     p.add_argument("--paseo", help="paseo 命令的完整路径（不在常见位置时）")
     p.add_argument("--no-service", action="store_true", help="不装 cron / launchd，runner 自己起（测试用）")
+    p.add_argument("--with-paseo", action="store_true", help="顺便装好 Paseo 并启动（要 Node.js 20.11+），会话在 Paseo App 里也看得到")
     p.set_defaults(func=cmd_join)
 
     sub.add_parser("leave", help="离开机群").set_defaults(func=cmd_leave)

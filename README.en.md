@@ -52,6 +52,8 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
   --name dev1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions [--token <token>] [--label net=intranet]
 ```
 
+Add `--with-paseo` to have this machine's sessions show up in the Paseo app. It installs Paseo from npm into `~/.local/share/fleet/paseo` (needs Node.js 20.11+, leaves global npm alone) and starts its daemon. If TRAE CLI is present it is registered with Paseo too, since Paseo only finds Claude Code, Codex, Cursor and the like by itself. From then on the runner restarts the daemon whenever it is down. To watch from a phone, run the `paseo daemon pair --relay` it prints; that turns on Paseo's own relay, which fleet itself does not need.
+
 `fleet join` writes `~/.config/fleet/node.json`, links the agent Skill, and keeps the runner alive: cron checks every 2 minutes on Linux (works in containers without systemd), launchd on macOS. A bare `fleet join` reinstalls and restarts it from the current code; `fleet leave` leaves.
 
 A machine that cannot reach the hub, but that the hub can reach over SSH: on the hub, `systemctl --user enable --now fleet-tunnel@<ssh-alias>` (see `systemd/`), then join that machine with `http://127.0.0.1:6780`.

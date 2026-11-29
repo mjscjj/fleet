@@ -731,6 +731,7 @@ class Runner:
 
     def heartbeat(self):
         while True:
+            self.keep_paseo()
             try:
                 self.hub.call("POST", "/api/heartbeat", {"node_id": self.config["node_id"], "info": gather(self.config, self.backends)},
                               timeout=60)
@@ -739,6 +740,18 @@ class Runner:
             except Exception as error:
                 log(f"heartbeat failed: {error}")
             time.sleep(HEARTBEAT_EVERY)
+
+    def keep_paseo(self):
+        """A Paseo daemon that `fleet join --with-paseo` installed is ours to keep running."""
+        paseo = self.backends["paseo"]
+        # A stopped daemon still answers `paseo status` (localDaemon: stopped); a running one has a version.
+        if not self.config.get("paseo_managed") or not paseo.available() or paseo.status().get("daemonVersion"):
+            return
+        try:
+            paseo.call(["daemon", "start"], timeout=300)
+            log("Paseo daemon was down; started it again")
+        except Exception as error:
+            log(f"Paseo daemon could not be started: {error}")
 
     def poll(self):
         acks, quiet = [], 0

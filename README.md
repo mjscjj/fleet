@@ -66,6 +66,8 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
   --name dev1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions [--token <令牌>] [--label net=intranet]
 ```
 
+想让这台机器的会话也出现在 Paseo App 里，加 `--with-paseo`：从 npm 把 Paseo 装进 `~/.local/share/fleet/paseo`（要 Node.js 20.11+，不动全局 npm），启动它的后台进程，本机有 TRAE CLI 就顺手登记进 Paseo（Paseo 自己只认得 Claude Code、Codex、Cursor 这些），以后后台进程停了 runner 会拉起来。手机上要看，再执行一次它提示的 `paseo daemon pair --relay` 配对（这一步会打开 Paseo 自己的中转，fleet 本身不需要）。
+
 `fleet join` 会写 `~/.config/fleet/node.json`，链好 Skill，并让 runner 常驻：Linux 用 cron 每 2 分钟确认一次（容器里没有 systemd 也行），macOS 用 launchd。再执行一次 `fleet join`（不带参数）就是用当前代码重装重启。离开用 `fleet leave`。
 
 **连不到中心、但中心连得到的机器**（比如一台公网机器）：中心配好免密 SSH 和别名，然后 `ln -sf ~/.local/fleet/systemd/fleet-tunnel@.service ~/.config/systemd/user/ && systemctl --user enable --now fleet-tunnel@<别名>`，那台机器用 `http://127.0.0.1:6780` 加入。
