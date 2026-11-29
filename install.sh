@@ -28,9 +28,12 @@ case "$1" in
   hub)
     if systemctl --user show-environment >/dev/null 2>&1; then
       mkdir -p "$HOME/.config/systemd/user"
-      sed "s#%h/.local/fleet#$DIR#" "$DIR/systemd/fleet-registry.service" > "$HOME/.config/systemd/user/fleet-registry.service"
+      python3 -c 'import sys; print(open(sys.argv[1]).read().replace("%h/.local/fleet", sys.argv[2]), end="")' \
+        "$DIR/systemd/fleet-registry.service" "$DIR" > "$HOME/.config/systemd/user/fleet-registry.service"
       systemctl --user daemon-reload
       systemctl --user enable --now fleet-registry
+      # Without linger a user service stops when its user logs out.
+      loginctl enable-linger "$USER" 2>/dev/null || echo "fleet: run 'loginctl enable-linger $USER' (may need sudo) so the hub keeps running after you log out" >&2
       echo "hub running on :6780 (systemctl --user status fleet-registry); data in ~/fleet"
     else
       echo "no systemd user session here; run the hub yourself: python3 $DIR/registry.py  (FLEET_PORT, FLEET_HOME, FLEET_TOKEN)"

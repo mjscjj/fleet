@@ -24,6 +24,7 @@ const md = (text) => ({ __html: marked.parse(text || '') });
 
 // 中心设了令牌时，第一次 401 问一次，存在这个浏览器里；同一批请求里别的 401 看到令牌已换就直接重试。
 const TOKEN_KEY = 'fleet-token';
+let tokenRefused = false; // 取消过一次就不再弹，刷新页面再问
 async function api(path, { method = 'GET', body, raw } = {}, retried = false) {
   const token = localStorage.getItem(TOKEN_KEY);
   const headers = body && raw === undefined ? { 'Content-Type': 'application/json' } : {};
@@ -35,8 +36,8 @@ async function api(path, { method = 'GET', body, raw } = {}, retried = false) {
   });
   if (res.status === 401 && !retried) {
     if (localStorage.getItem(TOKEN_KEY) === token) {
-      const typed = window.prompt('这个中心设了令牌，输入令牌（只存在这个浏览器里）');
-      if (!typed) throw new Error('没有令牌，看不了');
+      const typed = tokenRefused ? null : window.prompt('这个中心设了令牌，输入令牌（只存在这个浏览器里）');
+      if (!typed) { tokenRefused = true; throw new Error('这个中心要令牌；刷新页面重新输入'); }
       localStorage.setItem(TOKEN_KEY, typed.trim());
     }
     return api(path, { method, body, raw }, true);
@@ -664,7 +665,7 @@ function TaskDetail({ id, brief, data, act, back }) {
       ${task.status === 'blocked' && html`<div class="probe probe-wait">
         ${ask
           ? html`<b>等审批</b> <span class="mono">${ask.title}</span><div class="actions">${ask.options.map((o) => html`<button class=${'btn btn-s' + (/allow|approve/i.test(o.kind + o.id) && !/always|amend/i.test(o.kind + o.id) ? ' btn-primary' : '')} onClick=${() => answer(o.id)}>${o.name}</button>`)}</div>`
-          : html`<b>等审批</b> 去 ${task.to} 的 Paseo 里点`}
+          : task.backend === 'acp' ? html`<b>等审批</b> 已回答，等它接着干` : html`<b>等审批</b> 去 ${task.to} 的 Paseo 里点`}
       </div>`}
       <${Tabs} value=${tab} onChange=${setTab} tabs=${[
         ['result', done ? '结果' : '结果（还没完成）'], ['history', '往来', rounds || ''], ['prompt', '任务原文'], ['logs', '过程'], ['raw', '原始记录'],
@@ -715,7 +716,12 @@ function TaskLogs({ task }) {
   // 还在干就每 5 秒刷一次，看得到它正在做什么。
   useEffect(() => {
     if (DONE.has(task.status)) return undefined;
-    const timer = setInterval(() => document.hidden || api(`tasks/${task.id}/logs?tail=${tail}`).then((r) => setState(r)).catch(() => {}), 5000);
+    let inFlight = false; // 慢机器上上一次还没回来就不再发，免得堆积
+    const timer = setInterval(() => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      api(`tasks/${task.id}/logs?tail=${tail}`).then((r) => setState(r)).catch(() => {}).finally(() => { inFlight = false; });
+    }, 5000);
     return () => clearInterval(timer);
   }, [task.id, tail, task.status]);
   const items = state.items || [];

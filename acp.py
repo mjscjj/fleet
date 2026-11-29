@@ -24,7 +24,8 @@ class Connection:
 
     def __init__(self, command, cwd, env=None, on_update=None, on_permission=None, stderr=None):
         self.proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=stderr or subprocess.DEVNULL, text=True, bufsize=1, start_new_session=True)
+                                     stderr=stderr or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                     bufsize=1, start_new_session=True)
         self.on_update = on_update or (lambda update: None)
         self.on_permission = on_permission or (lambda params: None)
         self.pending, self.next_id = {}, 0
@@ -98,6 +99,14 @@ class Connection:
                     self._answer(message["id"], error={"code": -32601, "message": f"{method} not supported"})
         finally:
             self.closed.set()
+
+    def kill(self):
+        """Kill the agent's whole process group without waiting."""
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        self.closed.set()
 
     def close(self):
         if self.proc.poll() is None:

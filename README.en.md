@@ -56,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
 
 A machine that cannot reach the hub, but that the hub can reach over SSH: on the hub, `systemctl --user enable --now fleet-tunnel@<ssh-alias>` (see `systemd/`), then join that machine with `http://127.0.0.1:6780`.
 
-Upgrade: on the hub `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`; then `fleet upgrade --all` (each runner pulls and re-execs itself).
+Upgrade: on the hub `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`; then `fleet upgrade --all`. Each runner pulls and re-execs itself. Running Paseo sessions are unaffected; ACP turns are allowed to finish first. A machine that cannot reach GitHub pulls from the hub instead, which serves its own checkout read-only at `/git/` over git's plain HTTP protocol (token required when one is set). So every machine only ever needs to reach the hub.
 
 ## Agents and backends
 
@@ -93,6 +93,34 @@ Handing work between machines, local to remote or back: sessions are not moved, 
 - The runner starts agents with the machine user's login environment (PATH, proxies, API settings).
 - The knowledge base is plain Markdown.
 
+## Configuration
+
+Hub: `FLEET_HOME` (data, default `~/fleet`), `FLEET_PORT` (6780), `FLEET_TOKEN` (or `$FLEET_HOME/token`).
+Machines: `FLEET_CONFIG` (default `~/.config/fleet/node.json`), `FLEET_DATA` (default `~/fleet`). `install.sh`: `FLEET_DIR`, `FLEET_REPO`.
+`node.json`: `hub`, `name`, `node_id` (written by `fleet join`), `agent` (`backend` / `provider` / `model` / `mode`), `token`, `labels`, `paseo`, `path`, and `acp` for extra ACP commands.
+
+## Design choices and known limits
+
+- **Machines connect to the hub, never the other way.** A machine that can reach the hub (directly, over VPN or through an SSH tunnel) can work; the hub needs no addresses and no relay. A machine that neither side can reach is offline until it can, and its commands wait on the hub.
+- **30-second long polls.** Some networks silently drop connections that stay idle for around five minutes; under 30 seconds was solid. Commands are deleted only once acknowledged, so a dropped one is resent, never lost.
+- **Sessions do not move between machines.** They are tied to paths and environment and differ between CLIs. Handoffs and transfers carry the record and a note into a new session.
+- **One process per ACP turn.** The agent exits when the turn ends and the next turn loads the session again. A runner restart therefore interrupts only a turn in flight, and a follow-up continues it.
+- Approvals in Paseo sessions are answered in that machine's Paseo; ACP approvals are answered through the hub.
+- ACP session records in `~/fleet/runner/acp/` are never pruned.
+- The hub is a single process with file storage: fine for a personal or small-team fleet of a few to a few dozen machines.
+
+## Development
+
+```bash
+FLEET_HOME=/tmp/fleet-hub FLEET_PORT=16795 python3 registry.py &
+export FLEET_CONFIG=/tmp/fleet-t1/node.json FLEET_DATA=/tmp/fleet-t1/data
+./fleet join http://127.0.0.1:16795 --name t1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions --no-service
+./fleet runner &
+./fleet run t1 "reply OK" --wait
+```
+
+`--no-service` installs no cron / launchd entry and leaves skill links alone. There is no test suite; after a change, at least run, follow up and stop a task, and run an approval through ACP (`--mode default` and a write outside the workspace).
+
 ## Hub API (used by runners)
 
 | Endpoint | |
@@ -101,8 +129,9 @@ Handing work between machines, local to remote or back: sessions are not moved, 
 | `GET /api/nodes/<name>/inbox?wait=30&ack=<id,…>` | take commands, acknowledging the previous batch: `run` `send` `watch` `stop` `answer` `query` `upgrade` |
 | `POST /api/tasks/<id>/report` | `status` (running / blocked / done / failed), `session`, `result`, `ask` (pending approval) |
 | `POST /api/replies/<id>` | answer a `query` (sessions / logs / probe) |
+| `GET /git/…` | the hub's own checkout, for upgrades |
 
-Runner calls carry `X-Fleet-Node: <node_id>`; with a token, every call also carries `Authorization: Bearer <token>`.
+Runner calls carry `X-Fleet-Node: <node_id>`; a runner can only read its own inbox and report on its own tasks. With a token, every `/api/` and `/git/` call also carries `Authorization: Bearer <token>`. The console and CLI use the rest of `/api/` (nodes, tasks, reply / stop / answer, logs, kb, events); see the Chinese README for the full table.
 
 ## License
 

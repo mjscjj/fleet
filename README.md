@@ -70,7 +70,7 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
 
 **连不到中心、但中心连得到的机器**（比如一台公网机器）：中心配好免密 SSH 和别名，然后 `ln -sf ~/.local/fleet/systemd/fleet-tunnel@.service ~/.config/systemd/user/ && systemctl --user enable --now fleet-tunnel@<别名>`，那台机器用 `http://127.0.0.1:6780` 加入。
 
-**升级**：中心 `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`；各机器 `fleet upgrade --all`（runner 自己 `git pull` 并原地重启）。
+**升级**：中心 `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`；各机器 `fleet upgrade --all`（runner 自己 `git pull` 并原地重启，已经在跑的 Paseo 会话不受影响，自己开的 ACP 会话等这一轮干完再重启）。拉不到 GitHub 的机器会自动改从中心拉：中心在 `/git/` 用 git 的普通 HTTP 协议提供它自己这份代码（只读，设了令牌就要令牌）。所以每台机器只需要连得到中心。
 
 ## Agent 和后端
 
@@ -120,21 +120,76 @@ fleet upgrade [机器 ...|--all]             让 runner 升级并重启
 - runner 用那台机器用户的登录环境（PATH、代理、API 配置）启动 Agent。
 - 知识中心是明文 Markdown。
 
+## 配置
+
+| 在哪 | 名字 | 作用 |
+|---|---|---|
+| 中心环境变量 | `FLEET_HOME` | 数据目录，默认 `~/fleet` |
+| | `FLEET_PORT` | 端口，默认 6780 |
+| | `FLEET_TOKEN` | 令牌；也可以写在 `$FLEET_HOME/token` |
+| 机器环境变量 | `FLEET_CONFIG` | 本机配置，默认 `~/.config/fleet/node.json` |
+| | `FLEET_DATA` | 本机数据目录，默认 `~/fleet` |
+| `install.sh` | `FLEET_DIR`、`FLEET_REPO` | 代码装到哪、从哪拉 |
+| `node.json` | `hub`、`name`、`node_id` | 中心地址、本机名字、身份（`fleet join` 写，别手改 `node_id`） |
+| | `agent` | 默认 Agent：`backend`、`provider`、`model`、`mode` |
+| | `token`、`labels`、`paseo`、`path` | 令牌、标签、`paseo` 命令路径、补充到 PATH 的目录 |
+| | `acp` | 额外或覆盖的 ACP 命令，如 `{"gemini": ["gemini", "--experimental-acp"]}` |
+
 ## 数据
 
 中心 `~/fleet/`：`nodes.json`（机器表）、`counter`、`tasks/`、`inbox.json`（还没确认的指令）、`kb/`、`events.jsonl`、`token`（可选）。
-每台机器 `~/fleet/`：`work/`（默认工作目录）、`runner/state.json`（在盯的活、发件箱、见过的指令）、`runner/acp/`（ACP 会话记录）、`runner.log`。
+每台机器 `~/fleet/`：`work/`（默认工作目录）、`runner.log`、`runner/state.json`（在盯的活、发件箱、见过的指令）、`runner/acp/`（ACP 会话记录）、`runner/acp-agents.log`（ACP Agent 的标准错误输出）、`runner/runner.pid`、`runner/runner.lock`。
 
-## 中心接口（runner 用）
+## 中心接口
+
+runner 用的：
 
 | 接口 | 说明 |
 |---|---|
-| `POST /api/join`、`/api/heartbeat` | 加入、每 2 分钟心跳（带可用 Agent、runner 版本） |
-| `GET /api/nodes/<名>/inbox?wait=30&ack=<id,…>` | 取指令；`ack` 确认上一批。指令：`run` `send` `watch` `stop` `answer` `query` `upgrade` |
-| `POST /api/tasks/<编号>/report` | 回报：`status`（running / blocked / done / failed）、`session`、`result`、`ask`（待审批） |
+| `POST /api/join`、`/api/heartbeat`、`/api/leave` | 加入、每 2 分钟心跳（带可用 Agent、runner 版本）、离开 |
+| `GET /api/nodes/<名>/inbox?wait=30&ack=<id,…>` | 取指令，`ack` 确认上一批。指令：`run` `send` `watch` `stop` `answer` `query` `upgrade` |
+| `POST /api/tasks/<编号>/report` | 回报：`status`（running / blocked / done / failed）、`session`、`backend`、`result`、`ask`（待审批）、`note` |
 | `POST /api/replies/<id>` | 回答 `query`（sessions / logs / probe） |
+| `GET /git/…` | 中心这份代码，git 普通 HTTP 协议，升级用 |
 
-runner 的请求带 `X-Fleet-Node: <node_id>`，中心据此认机器；设了令牌时所有请求再带 `Authorization: Bearer <令牌>`。
+命令行和后台用的：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/nodes`、`POST /api/nodes/<名>/probe\|remove\|upgrade`、`GET /api/nodes/<名>/agents` | 机器列表、测连通、移出、升级、现查开着的会话 |
+| `GET /api/tasks?to=&from=&status=&batch=&q=&limit=`、`GET /api/tasks/<编号>` | 任务列表、单个任务（含原文 `text`） |
+| `POST /api/tasks` | 派活：`to`（名字或名字列表）、`prompt`、`title`、`agent`、`cwd`、`keep`、`session`、`from_task`、`from` |
+| `POST /api/tasks/<编号>/reply\|stop\|answer`、`GET /api/tasks/<编号>/logs?tail=` | 追问、叫停、回答审批（`request`、`option`）、执行过程 |
+| `GET /api/kb`、`GET\|PUT /api/kb/<文件>` | 知识中心 |
+| `GET /api/events`、`/api/meta`、`/api/help` | 事件流水、中心信息、后台说明 |
+
+runner 的请求带 `X-Fleet-Node: <node_id>`，中心据此认机器，只认自己的收件箱、只能回报派给自己的活；设了令牌时所有 `/api/` 和 `/git/` 请求再带 `Authorization: Bearer <令牌>`。
+
+## 设计取舍和已知限制
+
+- **机器连中心，不是中心连机器。** 只要机器能访问中心（直接、经 VPN 或经 SSH 隧道），就能干活；中心不需要知道机器的地址，也不需要任何中转服务。代价是两边都连不到对方的机器（比如没开 VPN 的笔记本）这段时间只能离线，指令在中心排着。
+- **长轮询 30 秒。** 实测有的网络会悄悄掐断空闲约 5 分钟的连接，两头都不知道；30 秒以内很稳。指令要 runner 确认才删，所以就算被掐也只会重发、不会丢。
+- **会话不跨机器搬。** 会话和路径、环境绑定，不同 CLI 之间也不通用；交接和转派靠把记录和说明带过去开新会话。
+- **ACP 会话每一轮一个进程。** 一轮结束 Agent 就退出，下一轮用会话加载接着干，runner 不用常驻一堆进程；代价是 runner 重启会打断正在跑的那一轮（追问可以接着干）。
+- **Paseo 会话的审批只能去那台机器的 Paseo 里点**；ACP 会话的审批在中心回答。
+- **ACP 会话记录不会自动清理**，在 `~/fleet/runner/acp/` 里越攒越多，需要时手动删。
+- 中心是单点、单进程，数据都是文件，适合几台到几十台机器的个人或小团队机群。
+
+## 开发和测试
+
+不碰正在用的中心和本机配置，起一套测试的：
+
+```bash
+# 测试中心：独立的数据目录和端口
+FLEET_HOME=/tmp/fleet-hub FLEET_PORT=16795 python3 registry.py &
+# 测试机器：独立的配置和数据目录；--no-service 不装 cron / launchd、不动技能软链
+export FLEET_CONFIG=/tmp/fleet-t1/node.json FLEET_DATA=/tmp/fleet-t1/data
+./fleet join http://127.0.0.1:16795 --name t1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions --no-service
+./fleet runner &
+./fleet run t1 "只回复 OK" --wait
+```
+
+在一个 Paseo 会话里起测试中心或 runner 时，环境里会有 `PASEO_WORKSPACE_ID` 等变量，代码会自己剔除，不用管。没有测试框架；改完至少跑一遍派活、追问、叫停，用 ACP 再跑一遍审批（`--mode default` 让它写工作区外的文件）。
 
 ## 排障
 

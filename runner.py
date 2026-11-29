@@ -18,6 +18,7 @@ Codex, ...). Standard library only.
 """
 
 import fcntl
+import http.client
 import json
 import os
 import platform
@@ -81,13 +82,13 @@ def log(message):
 
 
 def load_config():
-    return json.loads(CONFIG.read_text())
+    return json.loads(CONFIG.read_text(encoding="utf-8"))
 
 
 def save_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1))
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:6]}.tmp")  # several writers never share a temp file
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
 
 
@@ -186,8 +187,8 @@ class PaseoLocal:
         return shutil.which(self.binary, path=self.env.get("PATH")) is not None or Path(self.binary).exists()
 
     def call(self, args, timeout=120):
-        result = subprocess.run([self.binary] + args, capture_output=True, text=True, timeout=timeout, env=self.env,
-                                cwd=str(Path.home()))
+        result = subprocess.run([self.binary] + args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=timeout, env=self.env, cwd=str(Path.home()))
         if result.returncode != 0:
             raise RuntimeError((result.stderr or result.stdout).strip()[:500] or f"paseo {args[0]} failed")
         return json.loads(result.stdout) if result.stdout.strip().startswith(("{", "[")) else result.stdout
@@ -260,13 +261,28 @@ class Turn:
 
     def __init__(self, backend, record):
         self.backend, self.record = backend, record
-        self.status, self.ask, self.choice = "running", None, None
-        self.answered, self.cancelled, self.loading = threading.Event(), False, False
+        self.status = "running"
+        self.asks = {}  # pending approvals by request id, oldest first: {"info", "event", "choice"}
+        self.cancelled, self.loading = False, False
         self.conn, self.thread, self.saved_at = None, None, 0
+        # The record is changed by the agent's reader thread and saved from others.
+        self.lock = threading.RLock()
+
+    @property
+    def ask(self):
+        return next((slot["info"] for slot in list(self.asks.values())), None)
 
     def update(self, update):
         if self.loading:  # session/load replays the history; the record already has it
             return
+        with self.lock:
+            if not self.apply(update):
+                return
+            due = time.time() - self.saved_at > 2
+        if due:
+            self.save()
+
+    def apply(self, update):
         kind, items = update.get("sessionUpdate"), self.record["items"]
         content = update.get("content")
         text = content.get("text", "") if isinstance(content, dict) else ""
@@ -300,55 +316,74 @@ class Turn:
         elif kind == "plan":
             items[:] = [i for i in items if i.get("type") != "plan"] + [{"type": "plan", "entries": update.get("entries"), "at": stamp()}]
         else:
-            return
-        if time.time() - self.saved_at > 2:
-            self.save()
+            return False
+        return True
 
     def save(self):
-        self.saved_at = time.time()
-        self.backend.save(self.record)
+        with self.lock:
+            self.saved_at = time.time()
+            save_json(self.backend.path(self.record["id"]), self.record)
 
     def permission(self, params):
+        """Wait for someone to answer through the hub. Each request has its own slot,
+        so several pending at once are answered one by one."""
+        if self.cancelled:
+            return None
         options = params.get("options") or []
-        self.ask = {"id": uuid.uuid4().hex[:8], "title": (params.get("toolCall") or {}).get("title") or "",
-                    "options": [{"id": o.get("optionId"), "name": o.get("name"), "kind": o.get("kind")} for o in options]}
-        self.answered.clear()
-        self.answered.wait(TASK_LIMIT)
-        self.ask = None
-        return None if self.cancelled else self.choice
+        slot = {"info": {"id": uuid.uuid4().hex[:8], "title": (params.get("toolCall") or {}).get("title") or "",
+                         "options": [{"id": o.get("optionId"), "name": o.get("name"), "kind": o.get("kind")} for o in options]},
+                "event": threading.Event(), "choice": None}
+        self.asks[slot["info"]["id"]] = slot
+        try:
+            slot["event"].wait(TASK_LIMIT)
+        finally:
+            self.asks.pop(slot["info"]["id"], None)
+        return None if self.cancelled else slot["choice"]
 
     def answer(self, request, option):
-        if not self.ask or self.ask["id"] != request:
+        slot = self.asks.get(request)
+        if not slot:
             raise RuntimeError("这个审批已经不在等了")
-        self.choice = option
-        self.answered.set()
+        slot["choice"] = option
+        slot["event"].set()
 
     def begin(self, conn, prompt):
         self.conn = conn
-        self.record["items"].append({"type": "user_message", "text": prompt, "at": stamp()})
-        self.record["status"], self.record["error"] = "running", ""
+        with self.lock:
+            self.record["items"].append({"type": "user_message", "text": prompt, "at": stamp()})
+            self.record["status"], self.record["error"] = "running", ""
         self.save()
         self.thread = threading.Thread(target=self.run, args=(prompt,), daemon=True)
         self.thread.start()
 
     def run(self, prompt):
+        final, error = "idle", ""
         try:
             reply = self.conn.request("session/prompt", {"sessionId": self.record["id"], "prompt": [{"type": "text", "text": prompt}]},
                                       timeout=None)
-            self.status = "idle"
-            self.record["stop_reason"] = reply.get("stopReason")
-        except Exception as error:
-            self.status = "idle" if self.cancelled else "error"
-            self.record["error"] = "" if self.cancelled else str(error)
+            with self.lock:
+                self.record["stop_reason"] = reply.get("stopReason")
+        except Exception as failure:
+            if not self.cancelled:
+                final, error = "error", str(failure)
         finally:
-            self.record["status"] = self.status
-            self.conn.close()
-            self.save()
-            self.backend.done(self)
+            # Only once the process is gone and the record is on disk does the session
+            # read as idle: a follow-up sent right after "done" must not find it busy.
+            try:
+                self.conn.close()
+                with self.lock:
+                    self.record["status"], self.record["error"] = final, error
+                self.save()
+            except Exception as failure:
+                log(f"acp {self.record['id'][:8]}: closing the turn: {failure}")
+            finally:
+                self.backend.done(self)
+                self.status = final
 
     def cancel(self):
         self.cancelled = True
-        self.answered.set()
+        for slot in list(self.asks.values()):
+            slot["event"].set()
         try:
             self.conn.notify("session/cancel", {"sessionId": self.record["id"]})
         except Exception:
@@ -359,12 +394,21 @@ class Turn:
             self.conn.close()
             self.thread.join(5)
 
+    def kill(self):
+        """For a runner on its way out: no waiting, the process just goes."""
+        self.cancelled = True
+        for slot in list(self.asks.values()):
+            slot["event"].set()
+        if self.conn:
+            self.conn.kill()
+
 
 class AcpLocal:
     """ACP agents started by the runner itself. A session's record (agent,
     working directory, everything said and done) lives in runner/acp/<id>.json;
     each turn runs in a fresh agent process that loads the session first."""
     name = "acp"
+    INTERRUPTED = "这一轮被打断了（这台机器的 fleet runner 重启或退出），追问可以让它接着干"
 
     def __init__(self, config, env):
         self.commands = {**ACP_AGENTS, **(config.get("acp") or {})}
@@ -391,12 +435,13 @@ class AcpLocal:
         if turn:
             return turn.record
         try:
-            return json.loads(self.path(session).read_text())
+            return json.loads(self.path(session).read_text(encoding="utf-8"))
         except FileNotFoundError:
             raise RuntimeError(f"这台机器上没有 ACP 会话 {session}")
 
-    def save(self, record):
-        save_json(self.path(record["id"]), record)
+    def interrupted(self, session, record):
+        """Saved as running but no turn here: the process went away with an earlier runner."""
+        return record.get("status") == "running" and session not in self.live
 
     def done(self, turn):
         with self.lock:
@@ -421,6 +466,7 @@ class AcpLocal:
         except Exception:
             conn.close()
             raise
+        turn.conn = conn
         with self.lock:
             self.live[record["id"]] = turn
         turn.begin(conn, prompt)
@@ -442,6 +488,7 @@ class AcpLocal:
         except Exception:
             conn.close()
             raise
+        turn.conn = conn
         with self.lock:
             self.live[session] = turn
         turn.begin(conn, prompt)
@@ -455,13 +502,15 @@ class AcpLocal:
         turn = self.live.get(session)
         if turn:
             return turn.status, turn.ask
-        return self.load(session).get("status") or "idle", None
+        record = self.load(session)
+        return ("error" if self.interrupted(session, record) else record.get("status") or "idle"), None
 
     def replies(self, session):
         return [i["text"].strip() for i in self.load(session)["items"] if i["type"] == "assistant_message" and i["text"].strip()]
 
     def failure(self, session):
-        return self.load(session).get("error") or None
+        record = self.load(session)
+        return self.INTERRUPTED if self.interrupted(session, record) else record.get("error") or None
 
     def logs(self, session, tail):
         return {"items": self.load(session)["items"][-tail:]}
@@ -470,11 +519,12 @@ class AcpLocal:
         found = []
         for file in sorted(self.dir.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)[:200]:
             try:
-                record = json.loads(file.read_text())
-            except ValueError:
+                record = json.loads(file.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
                 continue
             task = re.match(r"fleet_task=(\d+)", record.get("label") or "")
-            found.append({"id": record["id"], "status": "running" if record["id"] in self.live else record.get("status") or "idle",
+            status = "running" if record["id"] in self.live else "error" if self.interrupted(record["id"], record) else record.get("status") or "idle"
+            found.append({"id": record["id"], "status": status,
                           "provider": f"acp:{record.get('provider')}", "name": record.get("title"), "cwd": record.get("cwd"),
                           "created": record.get("created"), "labels": {"fleet_task": task.group(1)} if task else {}})
         return found
@@ -522,7 +572,7 @@ class Hub:
             except Exception:
                 message = str(error)
             raise HubError(message or str(error), error.code)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:  # incl. a reply cut off halfway
             raise HubError(f"连不上中心 {self.base}：{error}")
 
 
@@ -575,12 +625,22 @@ class Runner:
         self.lock = threading.RLock()
         self.state_path = STATE / "state.json"
         try:
-            self.state = json.loads(self.state_path.read_text())
+            self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             self.state = {}
         for key, empty in (("seen", []), ("tasks", {}), ("stops", {}), ("outbox", [])):
             self.state.setdefault(key, empty)
         self.flush_now = threading.Event()
+        self.starting = 0       # commands between being taken and their prompt going in
+        self.draining = False   # an upgrade is waiting for those; take no new work meanwhile
+
+    def reload(self):
+        """A new token or a re-join since we started: read the config again."""
+        try:
+            self.config = load_config()
+            self.hub = Hub(self.config)
+        except Exception as error:
+            log(f"config not reloaded: {error}")
 
     # -- local state
 
@@ -622,24 +682,41 @@ class Runner:
         self.flush_now.set()
 
     def flush(self):
+        """Send reports oldest first. Hub away: try later. Token or identity refused:
+        reload the config and try later (never drop a result for that). Report
+        refused as wrong: drop it. One the hub keeps failing on: drop it after a
+        while, so it cannot hold up everything behind it."""
+        failures = {}
         while True:
             self.flush_now.wait(5)
             self.flush_now.clear()
-            while True:
-                with self.lock:
-                    if not self.state["outbox"]:
-                        break
-                    item = self.state["outbox"][0]
-                try:
-                    self.hub.call("POST", f"/api/tasks/{item['task']}/report", item)
-                except HubError as error:
-                    if error.code is None or error.code >= 500:
-                        break  # hub away; try again later
-                    log(f"report for #{item['task']} refused: {error}")
-                with self.lock:
-                    if self.state["outbox"] and self.state["outbox"][0] is item:
-                        self.state["outbox"].pop(0)
-                        self.save()
+            try:
+                while True:
+                    with self.lock:
+                        if not self.state["outbox"]:
+                            break
+                        item = self.state["outbox"][0]
+                    try:
+                        self.hub.call("POST", f"/api/tasks/{item['task']}/report", item)
+                    except HubError as error:
+                        if error.code in (401, 403):
+                            self.reload()
+                            break
+                        if error.code is None:
+                            break
+                        if error.code >= 500:
+                            failures[id(item)] = failures.get(id(item), 0) + 1
+                            if failures[id(item)] < 20:
+                                break
+                            log(f"report for #{item['task']} dropped after {failures[id(item)]} hub errors: {error}")
+                        else:
+                            log(f"report for #{item['task']} refused: {error}")
+                    with self.lock:
+                        if self.state["outbox"] and self.state["outbox"][0] is item:
+                            self.state["outbox"].pop(0)
+                            self.save()
+            except Exception as error:
+                log(f"flush: {error}")
 
     def heartbeat(self):
         while True:
@@ -655,29 +732,35 @@ class Runner:
     def poll(self):
         acks, quiet = [], 0
         while True:
-            query = urllib.parse.urlencode({"wait": POLL_WAIT, "ack": ",".join(acks)})
-            try:
-                commands = self.hub.call("GET", f"/api/nodes/{self.config['name']}/inbox?{query}", timeout=POLL_WAIT + 15)
-                quiet = 0
-            except HubError as error:
-                if error.code in (401, 403):  # a new token or a re-join since we started: read the config again
-                    self.config = load_config()
-                    self.hub = Hub(self.config)
-                # 404 from a hub that does not hand out work yet: keep the heartbeat going and ask again later.
-                quiet = min(quiet + 1, 6)
-                if quiet == 1 or error.code not in (404,):
-                    log(f"poll: {error}")
-                time.sleep(30 if error.code == 404 else 2 * quiet)
+            if self.draining:  # upgrading: leave new work queued on the hub for the new code
+                time.sleep(2)
                 continue
-            acks = []
-            for command in commands or []:
-                acks.append(command["id"])
-                with self.lock:
-                    if command["id"] in self.state["seen"]:
-                        continue
-                    self.state["seen"].append(command["id"])
-                    self.save()
-                self.dispatch(command)
+            try:
+                query = urllib.parse.urlencode({"wait": POLL_WAIT, "ack": ",".join(acks)})
+                try:
+                    commands = self.hub.call("GET", f"/api/nodes/{self.config['name']}/inbox?{query}", timeout=POLL_WAIT + 15)
+                    quiet = 0
+                except HubError as error:
+                    if error.code in (401, 403):
+                        self.reload()
+                    # 404 from a hub that does not hand out work yet: keep the heartbeat going and ask again later.
+                    quiet = min(quiet + 1, 6)
+                    if quiet == 1 or error.code not in (404,):
+                        log(f"poll: {error}")
+                    time.sleep(30 if error.code == 404 else 2 * quiet)
+                    continue
+                acks = []
+                for command in commands or []:
+                    acks.append(command["id"])
+                    with self.lock:
+                        if command["id"] in self.state["seen"]:
+                            continue
+                        self.state["seen"].append(command["id"])
+                        self.save()
+                    self.dispatch(command)
+            except Exception as error:  # whatever happens, keep asking
+                log(f"poll failed: {error}")
+                time.sleep(5)
 
     def dispatch(self, command):
         kind = command.get("type")
@@ -692,18 +775,30 @@ class Runner:
 
     def execute(self, command):
         """run (new session, or hand over to one already open), send (a follow-up) or
-        watch (adopt a session already working), then watch it to the end."""
+        watch (adopt a session already working), then watch it to the end.
+
+        `delivered` in the tracked entry says whether this round's prompt has gone in:
+        a stop before that only drops the prompt (the session may be someone's), a
+        stop after it stops the session. The stop flag is checked again right after
+        the prompt goes in, so a stop that arrives meanwhile is never missed."""
         task, round_no = str(command["task"]), int(command["round"])
         agent = command.get("agent") or {}
         keep = bool(command.get("keep"))
         session = command.get("session")
+        with self.lock:
+            self.starting += 1
+        starting = True
         try:
             backend = self.backend(command.get("backend") or agent.get("backend") or "paseo")
-            self.track(task, round_no, backend=backend.name, session=session, keep=keep)
+            entry = {"backend": backend.name, "keep": keep}
+            self.track(task, round_no, **entry, session=session, delivered=False)
             if command["type"] == "run" and not session:
+                if self.stopped(task, round_no):
+                    return
                 session = backend.start(command["prompt"], command.get("title") or f"#{task}", command.get("cwd") or str(DATA / "work"),
                                         agent, f"fleet_task={task}")
-                self.track(task, round_no, backend=backend.name, session=session, keep=keep)
+                baseline = 0
+                self.track(task, round_no, **entry, session=session, delivered=True, baseline=baseline)
                 self.report(task, round_no, "running", session=session, backend=backend.name, started=True)
                 if self.stopped(task, round_no):  # stopped while the session was being created
                     backend.stop(session)
@@ -711,22 +806,37 @@ class Runner:
                         self.close(backend, task, session)
                     return
                 log(f"task #{task} running as {backend.name}:{session[:8]}")
-                baseline = 0
             elif command["type"] in ("run", "send"):
                 if command.get("wait_idle") and not self.wait_idle(backend, task, round_no, session):
                     return
+                if self.stopped(task, round_no):
+                    return
                 baseline = len(backend.replies(session))
+                self.track(task, round_no, **entry, session=session, delivered=False, baseline=baseline)
                 backend.send(session, command["prompt"])
+                self.track(task, round_no, **entry, session=session, delivered=True, baseline=baseline)
+                if self.stopped(task, round_no):  # the stop came while the prompt was going in
+                    backend.stop(session)
+                    if not keep:
+                        self.close(backend, task, session)
+                    return
                 self.report(task, round_no, "running", session=session, backend=backend.name, started=command["type"] == "run")
                 log(f"task #{task} round {round_no} sent to {backend.name}:{session[:8]}")
             else:
-                baseline = None
+                baseline = command.get("baseline")
+                self.track(task, round_no, **entry, session=session, delivered=True, baseline=baseline)
+            with self.lock:
+                self.starting -= 1
+            starting = False
             self.watch(backend, task, round_no, session, baseline, keep)
         except Exception as error:
             log(f"task #{task} failed: {error}")
             if not self.stopped(task, round_no):
                 self.report(task, round_no, "failed", result=f"派活失败：{error}", session=session)
         finally:
+            if starting:
+                with self.lock:
+                    self.starting -= 1
             self.untrack(task, round_no)
 
     def wait_idle(self, backend, task, round_no, session):
@@ -755,7 +865,11 @@ class Runner:
                 log(f"task #{task} state: {error}")
                 continue
             if status in ("idle", "error", "closed"):
-                said = backend.replies(session)
+                try:
+                    said = backend.replies(session)
+                except Exception as error:  # a one-off failure reading the log is not the task failing
+                    log(f"task #{task} replies: {error}")
+                    continue
                 fresh = len(said) > baseline if baseline is not None else bool(said)
                 # Idle with nothing new usually means the turn has not started yet.
                 if status == "idle" and not fresh and time.time() - begun < SILENT_GRACE:
@@ -792,10 +906,17 @@ class Runner:
             self.state["stops"] = dict(list(self.state["stops"].items())[-500:])
             self.save()
         mine = self.tracked(task)
-        session = command.get("session") or mine.get("session")
+        if mine:
+            if not mine.get("delivered"):
+                return  # still waiting to go in: execute sees the stop and drops the prompt
+            session, backend_name = mine.get("session"), mine.get("backend")
+        else:
+            if command.get("ours") is False:
+                return  # a handed-over session's own turn is not ours to stop
+            session, backend_name = command.get("session"), command.get("backend")
         if not session:
             return
-        backend = self.backend(command.get("backend") or mine.get("backend") or "paseo")
+        backend = self.backend(backend_name or "paseo")
         try:
             backend.stop(session)
             log(f"task #{task} stopped")
@@ -839,45 +960,59 @@ class Runner:
             log(f"query reply: {error}")
 
     def upgrade(self, command):
-        # Paseo sessions live in the daemon and carry on; ACP turns live in this
-        # process, so let the ones running finish first (up to an hour).
-        for _ in range(360):
-            if not self.backends["acp"].live:
-                break
-            time.sleep(10)
-        result = pull_code(self.config, self.env)
-        log(f"upgrade: {(result.stdout + result.stderr).strip()[:300]}")
-        if result.returncode != 0:
-            return
-        link_skill()
-        self.save()
-        log("restarting on the new code")
-        self.end_turns()
-        os.execv(sys.executable, [sys.executable, str(HERE / "fleet"), "runner"])
+        """Take no new work, let what is starting go in and ACP turns finish (Paseo
+        sessions live in the daemon and carry on), pull, and come back as the new code.
+        Commands not taken meanwhile wait on the hub; nothing is lost."""
+        self.draining = True
+        try:
+            for _ in range(720):  # up to an hour
+                with self.lock:
+                    starting = self.starting
+                if not starting and not self.backends["acp"].live:
+                    break
+                time.sleep(5)
+            result = pull_code(self.config, self.env)
+            log(f"upgrade: {(result.stdout + result.stderr).strip()[:300]}")
+            if result.returncode != 0:
+                return
+            link_skill()
+            self.save()
+            log("restarting on the new code")
+            self.end_turns()
+            os.execv(sys.executable, [sys.executable, str(HERE / "fleet"), "runner"])
+        finally:
+            self.draining = False  # only reached when the upgrade did not happen
 
     # -- start and end
 
     def end_turns(self):
         for turn in list(self.backends["acp"].live.values()):
-            turn.cancelled = True
-            turn.conn.close()
+            try:
+                turn.kill()
+            except Exception:
+                pass
 
     def terminate(self, signum, frame):
-        log("stopping")
-        self.end_turns()
-        self.save()
-        os._exit(0)
+        try:
+            log("stopping")
+            self.end_turns()
+            self.save()
+        finally:
+            os._exit(0)
 
     def resume(self):
         """Sessions this runner was watching before it restarted."""
         for task, mine in list(self.state["tasks"].items()):
             round_no, session = mine["round"], mine.get("session")
-            if self.stopped(task, round_no):
-                self.untrack(task, round_no)
+            if self.stopped(task, round_no) or not mine.get("delivered", True):
+                self.untrack(task, round_no)  # stopped, or its prompt never went in: the hub sends it again if needed
+                if not mine.get("delivered", True) and not self.stopped(task, round_no):
+                    self.report(task, round_no, "failed", session=session,
+                                result="这台机器的 fleet runner 重启时，这一轮还没交给 Agent。请重新派（已经有会话的可以直接追问）。")
             elif session and mine.get("backend") == "paseo":
                 log(f"task #{task}: watching {session[:8]} again")
                 self.dispatch({"type": "watch", "id": "", "task": task, "round": round_no, "session": session,
-                               "backend": "paseo", "keep": mine.get("keep")})
+                               "backend": "paseo", "keep": mine.get("keep"), "baseline": mine.get("baseline")})
             else:
                 self.untrack(task, round_no)
                 self.report(task, round_no, "failed", session=session,

@@ -25,6 +25,7 @@ Standard library only. Config: ~/.config/fleet/node.json. Work dir: ~/fleet/work
 """
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -108,11 +109,17 @@ def unlink_skill():
 # ---- keeping the runner going ------------------------------------------------
 
 def runner_pid():
+    """The running runner's pid, or None. A runner holds runner.lock for as long as it
+    lives, so a pid file left from before a reboot (now someone else's pid) is ignored."""
     try:
-        pid = int((STATE / "runner.pid").read_text())
-        os.kill(pid, 0)
-        return pid
-    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        with open(STATE / "runner.lock", "a") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return None  # nobody holds it: no runner
+    except OSError:
+        pass
+    try:
+        return int((STATE / "runner.pid").read_text())
+    except (FileNotFoundError, ValueError):
         return None
 
 
@@ -120,7 +127,10 @@ def stop_runner():
     pid = runner_pid()
     if not pid:
         return
-    os.kill(pid, signal.SIGTERM)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
     for _ in range(50):
         if not runner_pid():
             return
@@ -133,13 +143,21 @@ def crontab(lines=None):
     subprocess.run(["crontab", "-"], input="\n".join(lines) + ("\n" if lines else ""), text=True, check=True)
 
 
+def has_cron():
+    from shutil import which
+    return which("crontab") is not None
+
+
 def launchd_plist():
     log = DATA / "runner.log"
+    overrides = {k: v for k in ("FLEET_CONFIG", "FLEET_DATA") if (v := os.environ.get(k))}
+    env = ("<key>EnvironmentVariables</key><dict>" + "".join(f"<key>{k}</key><string>{v}</string>" for k, v in overrides.items())
+           + "</dict>") if overrides else ""
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>com.fleet.runner</string>
-<key>ProgramArguments</key><array><string>{sys.executable}</string><string>{HERE / 'fleet'}</string><string>runner</string></array>
+<key>ProgramArguments</key><array><string>{sys.executable}</string><string>{HERE / 'fleet'}</string><string>runner</string></array>{env}
 <key>KeepAlive</key><true/><key>RunAtLoad</key><true/><key>ThrottleInterval</key><integer>10</integer>
 <key>StandardOutPath</key><string>{log}</string><key>StandardErrorPath</key><string>{log}</string>
 </dict></plist>
@@ -164,9 +182,12 @@ def install_service():
         return "launchd 常驻"
     command = f"{sys.executable} {HERE / 'fleet'} runner --ensure >> {DATA / 'runner.log'} 2>&1"
     env_prefix = "".join(f"{k}={v} " for k in ("FLEET_CONFIG", "FLEET_DATA") if (v := os.environ.get(k)))
+    stop_runner()
+    if not has_cron():
+        start_runner()
+        return "已启动，但这台机器没有 cron，runner 退出或重启后不会自己回来（自己配个开机自启：fleet runner --ensure）"
     lines = [line for line in crontab() if not any(tag in line for tag in CRON_TAGS)]
     crontab(lines + [f"*/2 * * * * {env_prefix}{command} {CRON_TAGS[0]}"])
-    stop_runner()
     start_runner()
     return "cron 每 2 分钟确认在跑"
 
@@ -183,7 +204,7 @@ def remove_service():
             if plist.exists():
                 subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
                 plist.unlink()
-    else:
+    elif has_cron():
         crontab([line for line in crontab() if not any(tag in line for tag in CRON_TAGS)])
     stop_runner()
 
@@ -228,7 +249,7 @@ def cmd_join(args):
         "agent": agent,
         "labels": dict(label.split("=", 1) for label in args.label) if args.label else old.get("labels", {}),
         "paseo": paseo,
-        "path": PATH_HINTS,
+        "path": old.get("path") or PATH_HINTS,
     }
     if args.token or old.get("token"):
         config["token"] = args.token or old["token"]
@@ -236,9 +257,11 @@ def cmd_join(args):
     save_config(config)
     try:
         joined = call_hub(config, "POST", "/api/join", {"name": name, "node_id": config["node_id"], "info": gather(config)})
-    except SystemExit:  # refused (e.g. the name is taken): keep this machine's old identity
+    except SystemExit:  # refused (e.g. the name is taken): keep this machine's old identity, or none
         if old:
             save_config(old)
+        else:
+            CONFIG.unlink(missing_ok=True)
         raise
     config["node_id"] = joined["node_id"]
     save_config(config)
@@ -341,7 +364,7 @@ def cmd_answer(args):
 
 def cmd_ls(args):
     config = load_config()
-    query = "&".join(f"{k}={v}" for k, v in (("to", args.to), ("from", args.sender), ("status", args.status)) if v)
+    query = urllib.parse.urlencode({k: v for k, v in (("to", args.to), ("from", args.sender), ("status", args.status)) if v})
     for t in call_hub(config, "GET", f"/api/tasks?limit={args.n}&{query}"):
         print(f"#{t['id']:<5} {t['created']}  {t['from']} → {t['to']:<8} {t['status']:<8} {t['title']}")
 
