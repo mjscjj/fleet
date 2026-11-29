@@ -1,5 +1,5 @@
 // 机群总控：中心 registry.py 提供的静态页面，没有构建步骤。
-// 数据每 5 秒从 api/ 拉一次（相对路径，所以挂在 jarvisx/fleet/ 下也能用）。
+// 数据每 5 秒从 api/ 拉一次（相对路径，所以挂在反向代理的子路径下也能用）。
 import { html, render, useState, useEffect, useMemo, useRef, useCallback } from './vendor/preact-htm.js';
 import { marked } from './vendor/marked.js';
 

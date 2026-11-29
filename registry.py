@@ -1161,7 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def allowed(self):
         """With a token set (FLEET_TOKEN, or $FLEET_HOME/token) every /api call carries it."""
-        if not TOKEN or not urlparse(self.path).path.startswith("/api/"):
+        if not TOKEN or not urlparse(self.path).path.startswith(("/api/", "/git/")):
             return True
         if self.headers.get("Authorization") == f"Bearer {TOKEN}":
             return True
@@ -1176,6 +1176,20 @@ class Handler(BaseHTTPRequestHandler):
         if not node:
             raise PermissionError("中心不认识这台机器，重新 fleet join")
         return node["name"]
+
+    def git_file(self, rel):
+        """This checkout over git's plain HTTP protocol, read-only: machines that
+        cannot reach the code's home (GitHub) upgrade from the hub instead."""
+        root = (HERE / ".git").resolve()
+        target = (root / unquote(rel)).resolve()
+        if root not in target.parents or not target.is_file():
+            return self.send(404, "not found", "text/plain")
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_GET(self):
         if not self.allowed():
@@ -1196,6 +1210,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.static("index.html")
         if url.path.startswith("/console/"):
             return self.static(url.path[len("/console/"):])
+        if url.path.startswith("/git/"):
+            return self.git_file(url.path[len("/git/"):])
         if url.path == "/api/meta":
             return self.send(200, meta_info())
         if url.path == "/api/help":
@@ -1355,6 +1371,7 @@ def main():
     token_file = HOME / "token"
     TOKEN = os.environ.get("FLEET_TOKEN") or (token_file.read_text().strip() if token_file.exists() else None)
     SELF_SERVER = own_server_id()
+    subprocess.run(["git", "-C", str(HERE), "update-server-info"], capture_output=True)  # for /git/
     load_inbox()
     resume()
     threading.Thread(target=watch_offline, daemon=True).start()

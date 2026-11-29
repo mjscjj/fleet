@@ -1,88 +1,147 @@
-# fleet：机群总控
+# fleet：多机器 Agent 总控
 
-几台机器组成一个机群：一台中心登记所有机器、知道怎么连到每台的 Paseo；任何人或任何 Agent 都通过中心把活派给某台机器的默认 Agent，每个活记成中心上的一个 Markdown 文件，可以追问、叫停。执行完全交给 Paseo，这里只补登记、连法和记录。中心还放着一个知识中心：一组所有 Agent 共用的 Markdown 文件（机器、账号、密钥、模型等），任何机器用 `fleet kb` 读写。中心自带一个管理后台（机群总控）。只用 Python 标准库，页面是静态文件、没有构建步骤。
+[English](README.en.md)
+
+几台机器组成一个机群。一台中心登记所有机器；任何人或任何 Agent 都通过中心把活派给某台机器上的 Agent（TRAE CLI、Claude Code、Codex……），可以追问、叫停、审批、把活交接或转派到另一台机器。每个活在中心记成一个 Markdown 文件。中心还带一个所有 Agent 共用的知识中心和一个管理后台。
+
+- **不需要中转。** 每台机器上的 `fleet runner` 主动连中心取活，中心从不连机器。连不进去的 Mac、容器、IP 常变的笔记本都一样能用。
+- **不绑定 Agent。** 每台机器用什么 CLI、什么模型，是那台机器自己的配置。执行后端可以是本机的 [Paseo](https://paseo.sh)，也可以是任何支持 [ACP](https://agentclientprotocol.com) 的 Agent，由 runner 直接驱动。
+- **只用 Python 标准库**，后台是静态页面，没有构建步骤。
+
+## 怎么工作
+
+```
+         fleet run / 后台                         每台机器
+  人或 Agent ──────────────▶  中心（registry.py） ◀──────── fleet runner
+                              · 机器表、心跳           长轮询取活（≤30 秒一次）
+                              · 任务账本（Markdown）     回报状态和结果
+                              · 每台机器一个指令队列        │
+                              · 知识中心、后台             ▼
+                                                    Paseo（本机） 或 ACP Agent
+                                                    TRAE CLI · Claude Code · Codex …
+```
+
+1. `fleet run <机器> "任务"`：中心写 `~/fleet/tasks/<日期>/<编号>-<机器>-<标题>.md`（排队），在那台机器的队列里放一条 `run`。
+2. 那台机器的 runner 正挂着一个请求在等（长轮询），立刻拿到，在本机开会话开始干，回报「在干」和会话 id。
+3. runner 每 5 秒看一次会话；这一轮结束就把最后一条消息作为结果报回中心，然后收掉会话（`--keep` 时保留）。
+4. 追问、叫停、审批都是同样的指令；机器不在线时在中心排着，它连上再执行。
+
+可靠性上的几个约定：
+
+- 每次长轮询最多 30 秒（中心上限 60 秒）。实测有的网络会悄悄掐断空闲几分钟的连接，两头都察觉不到。
+- 每条指令有 id，runner 下一次来取时确认，中心才删；没确认就重发，runner 认得已经执行过的 id。
+- runner 的回报先进本地发件箱，中心不在时存着，回来再补。
+- runner 重启后接着盯它正在跑的 Paseo 会话；它自己开的 ACP 会话那一轮记为中断，追问会在原会话里接着干。
 
 ## 组成
 
 | 文件 | 在哪跑 | 作用 |
 |---|---|---|
-| `registry.py` | 只在中心 | HTTP 服务（6780，IPv4+IPv6）：节点登记与心跳、派活 / 追问 / 叫停接口、任务记录、知识中心、事件流水、后台页面 |
-| `console/` | 只在中心 | 后台页面（Preact + htm、marked，都放在 `console/vendor/`），`registry.py` 直接提供 |
-| `docs/help.md` | 只在中心 | 后台每个 ⓘ 的说明，一个 `## 名字` 对应一个 ⓘ；改说明只改这里 |
-| `fleet` | 每台机器 | 命令行：`join` / `leave` / `nodes` / `run` / `reply` / `stop` / `ls` / `show` / `kb` / `report` |
-| `skills/fleet/SKILL.md` | 每台机器 | 告诉 Agent 怎么看机群、怎么派活、收到机群任务怎么交结果；`join` 时软链进 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.trae/skills`（存在的才链） |
-| `systemd/fleet-registry.service` | 只在中心 | 用户服务 |
-| `systemd/fleet-tunnel@.service` | 只在中心 | 给连不到中心的机器开反向 SSH 隧道，让它在自己的 `127.0.0.1:6780` 访问中心 |
-
-## 加入和心跳
-
-每台机器（包括中心自己）`fleet join` 后每 2 分钟上报一次（Linux 用 crontab，Mac 用 launchd）：IP、Paseo 的监听地址和配对链接、可用的 CLI、默认 Agent、在跑几个。IP 会变的机器（WiFi）靠这个保持最新；6 分钟没心跳算离线。
-
-连不到中心、但中心连得到的机器（如公网机器）：中心开一条反向 SSH 隧道 `fleet-tunnel@<ssh 别名>`，那台机器用 `http://127.0.0.1:6780` 加入，之后和别的机器完全一样。
-
-## 中心怎么连到每台的 Paseo
-
-- 中心自己：本机 daemon。
-- 对方 Paseo 监听 `0.0.0.0` 且中心连得通：直连 `IP:端口`。连不上时（Mac 的 VPN 地址常在两次心跳之间变）自动改走下面的中转。
-- 其他（只监听本机、IP 会变、连不进来的）：用它上报的配对链接走 Paseo 中转，IP 变了也不影响。
-
-## 派活和记录
-
-`fleet run <机器> "任务"` → 中心写 `~/fleet/tasks/<日期>/<编号>-<机器>-<标题>.md`（`queued`）→ 在目标 daemon 上用它的默认 Agent 创建一个 Agent，工作目录默认是对方的 `~/fleet/work`（`running`，记下 Paseo agent id）→ 每 20 秒看一次，结束后把 Agent 最后一条消息写进「结果」（`done` / `failed`；等审批时是 `blocked`）。中心重启后会接着跟进没结束的任务。
-
-活结束（完成、失败、叫停）后，中心把对方 Paseo 里这次的 Agent 归档（工作区里只有它就归档整个工作区）；`~/fleet/work` 这个项目在那台机器没有别的活、没有活着的工作区时删掉，下次派活会自动再建。追问照样能发给已归档的 Agent，它会自己回来，这一轮结束后再归档。要看过程去 Paseo 的归档里找，任务文件里有 `paseo_agent`。
-
-- `fleet run ... --keep`：干完不归档这次新开的会话（默认归档，用户明确要求才用）。
-- `fleet run <机器> ... --session <会话 id 或前缀>`：不新开会话，交给对方机器上已经开着的会话（`fleet sessions <机器>` 列出来挑）。中心等那个会话空闲了再发，避免打断它正在跑的一轮；任务照样记录、可追问、可叫停；已有会话不是机群开的，干完一律不归档。任务文件里 `keep: yes` 表示不归档，`handoff: yes` 表示交给了已有会话。
-- `fleet reply <编号> "..."`：干完后接着问同一个 Agent。上一轮结果和这次追问移进「往来」，新结果写进「结果」，`rounds` 加一。还在干的活不能追问，先等或者 `fleet stop`。
-- `fleet stop <编号>`：停掉对方的 Agent，状态 `stopped`。
-
-一次派给多台（`POST /api/tasks` 的 `to` 是列表）时，每台一个活，用同一个 `batch` 串起来。
-
-任务文件开头是 `id / title / from / to / agent / status / created / started / finished / rounds / cwd / paseo_agent / batch`，正文是「任务」「往来」（有追问才有）「结果」。`from` 是派活机器名，从 Paseo Agent 里派时带上那个 Agent 的短 id。
-
-## 知识中心
-
-中心的 `~/fleet/kb/` 是一组 Markdown 文件，`README.md` 写原则和目录。接口：`GET /api/kb`（文件列表）、`GET /api/kb/<文件>`（原文）、`PUT /api/kb/<文件>`（整篇替换，不存在就新建）；后台「知识中心」页可以看和改（旧的 `/kb` 链接会跳过去）。只能读写 kb 目录里的 `.md`。命令行 `fleet kb [文件] [--ls] [--put]`。内容只在中心，不进本仓库（本仓库是公开的）。
-
-## 后台
-
-中心的 `/`：`http://<中心IP>:6780/`，或 https://jarvisx.bytedance.net/fleet/ （jarvisx 网关 `amz/product-demo/gateway.py` 去掉 `/fleet` 前缀转到 6780，页面里全用相对路径）。
-
-- 总览：要处理的活（等审批、24 小时内失败、跑超过 1 小时）、在干的活、机器表（心跳余量条、最近 10 个活）、最近任务和事件。
-- 机器：点开看全部字段；现查对方 Paseo 里的 Agent（`GET /api/nodes/<名>/agents`）、测连通（`POST …/probe`）、复制加入命令、移出机群（`POST …/remove`）。
-- 任务：筛选、搜索、按批次看；详情里看结果、往来、原文、现拉的执行过程（`GET /api/tasks/<编号>/logs`）和原始记录；追问、叫停、再派一次。
-- 事件：中心的流水，存在 `~/fleet/events.jsonl`（`GET /api/events`），只用来看。
-- 知识中心：看和改 `kb/`。
-
-后台没有登录，和 6780 端口一样，能打开就能派活。
+| `registry.py` | 中心 | HTTP 服务（默认 6780，IPv4+IPv6）：机器登记与心跳、指令队列、任务账本、知识中心、事件流水、后台 |
+| `fleet` | 每台机器 | 命令行，见下 |
+| `runner.py` | 每台机器 | `fleet runner` 的实现：长轮询、执行、回报；Paseo 和 ACP 两个后端 |
+| `acp.py` | 每台机器 | 最小的 ACP 客户端（stdio 上的 JSON-RPC） |
+| `console/` | 中心 | 后台页面（Preact + htm、marked，都在 `console/vendor/`） |
+| `docs/help.md` | 中心 | 后台每个 ⓘ 的说明 |
+| `skills/fleet/SKILL.md` | 每台机器 | 告诉 Agent 怎么看机群、派活、交接、收到机群任务怎么交结果；`fleet join` 时软链进 `~/.agents/skills` 等目录 |
+| `systemd/` | 中心 | 中心的用户服务；给连不到中心的机器开反向 SSH 隧道的服务 |
+| `install.sh` | 任意 | 一条命令装中心或加入机群 |
 
 ## 安装
 
-各机把本仓库 clone 到 `~/.local/fleet`（`git clone https://github.com/mjscjj/fleet.git ~/.local/fleet`），升级就 `git -C ~/.local/fleet pull`；中心升级后还要 `systemctl --user restart fleet-registry`。
+要 Python 3.9+ 和 git。
 
-中心：
-
-```bash
-mkdir -p ~/.config/systemd/user && ln -sf ~/.local/fleet/systemd/fleet-registry.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now fleet-registry
-ln -sf ~/.local/fleet/fleet ~/.local/bin/fleet
-fleet join http://<中心IP>:6780 --name <名字> --agent <provider>/<model> --mode <权限模式>
-```
-
-其他机器：
+**中心**（Linux，用 systemd 用户服务）：
 
 ```bash
-ln -sf ~/.local/fleet/fleet ~/.local/bin/fleet
-fleet join http://<中心IP>:6780 --name <名字> --agent traecli/gpt-6.2-sol/high --mode bypass_permissions
+curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh -s -- hub
 ```
 
-连不到中心的机器：中心先配好免密 SSH 和别名，`ln -sf ~/.local/fleet/systemd/fleet-tunnel@.service ~/.config/systemd/user/ && systemctl --user enable --now fleet-tunnel@<别名>`，那台机器再用 `http://127.0.0.1:6780` join。
+装到 `~/.local/fleet`，`fleet` 链到 `~/.local/bin`，起 `fleet-registry` 用户服务，数据在 `~/fleet/`。要令牌就在启动前写 `~/fleet/token`（或设 `FLEET_TOKEN`），之后所有接口、命令行、后台都要带上它。
 
-`--agent` 的模型名按那台机器 `paseo provider models <provider>` 列出的写（Codex 的模型名可能带机器自己的前缀）。`paseo` 不在常见位置时加 `--paseo <完整路径>`。改默认 Agent 就重新 `fleet join --agent …`；不带参数的 `fleet join` 沿用本机现在的配置，只重装心跳定时器和技能软链（换了代码位置时用）。离开用 `fleet leave`。
+**每台机器**（包括中心自己）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh -s -- join http://<中心>:6780 \
+  --name dev1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions [--token <令牌>] [--label net=intranet]
+```
+
+`fleet join` 会写 `~/.config/fleet/node.json`，链好 Skill，并让 runner 常驻：Linux 用 cron 每 2 分钟确认一次（容器里没有 systemd 也行），macOS 用 launchd。再执行一次 `fleet join`（不带参数）就是用当前代码重装重启。离开用 `fleet leave`。
+
+**连不到中心、但中心连得到的机器**（比如一台公网机器）：中心配好免密 SSH 和别名，然后 `ln -sf ~/.local/fleet/systemd/fleet-tunnel@.service ~/.config/systemd/user/ && systemctl --user enable --now fleet-tunnel@<别名>`，那台机器用 `http://127.0.0.1:6780` 加入。
+
+**升级**：中心 `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`；各机器 `fleet upgrade --all`（runner 自己 `git pull` 并原地重启）。
+
+## Agent 和后端
+
+Agent 写成 `[后端:]provider/model`，比如 `traecli/gpt-6.1-sol/high`、`acp:claude/claude-opus-5`、`acp:codex/gpt-6.1-sol[high]`。不写后端时，装了 Paseo 的机器用 `paseo`，否则用 `acp`。
+
+- **paseo**：runner 在本机调 `paseo` 命令开会话，会话在 Paseo App 里也看得到、能接手。provider 和模型名按 `paseo provider models <provider>` 写。
+- **acp**：runner 自己起 ACP Agent，每一轮一个进程，会话记录在 `~/fleet/runner/acp/`。内置三种：`traecli`（`traecli acp serve`）、`claude`（`claude-agent-acp`）、`codex`（`codex-acp`）；后两个用 `fleet acp-install` 装（要 npm）。别的 ACP Agent 在 `node.json` 里加 `"acp": {"gemini": ["gemini", "--experimental-acp"]}`。
+
+模型和权限模式用 Agent 自己报的选项设置：模型名在它的模型列表里就直接用；否则把结尾的 `/high`、`[high]` 当推理强度。每台机器能用哪些 Agent 看 `fleet nodes --json` 里的 `agents`，或后台的「可用 Agent」。
+
+中心不运行 Agent、也不决定用哪个：默认 Agent 是每台机器 `fleet join --agent` 定的，派活时可以 `--agent` 换。
+
+## 用法
+
+```
+fleet nodes                               有哪些机器、在不在线、默认 Agent、在跑几个
+fleet run <机器> "任务" [--wait]            派活（- 从标准输入读）；--agent / --mode / --cwd / --keep
+fleet run <机器> - --session <会话>         交给那台机器上已经开着的会话（fleet sessions <机器> 列出来挑）
+fleet run <机器> "接着做什么" --from-task N   转派：把任务 N 的原文、往来、最新结果带到这台机器接着干
+fleet reply <编号> "追问" [--wait]           同一个会话接着干
+fleet stop <编号>                          叫停（对方不在线就等它连上再停；还没交出去的直接收回）
+fleet show <编号> / fleet answer <编号> <选项>  看记录；等审批时回答
+fleet ls [--to N] [--status S]            派活记录
+fleet kb [文件] [--ls] [--put]             知识中心
+fleet upgrade [机器 ...|--all]             让 runner 升级并重启
+```
+
+**交接**（本机干了一半放到远端，或者远端干完拿回本机）：会话不跨机器搬（会话和路径、环境绑定，不同 CLI 之间也不通），而是写一份交接说明开新会话：目标、做到哪、结论和没走通的路、文件在哪、下一步、怎么算做完。代码改动推到一个分支，在交接里写分支名。已经派出去的活要换地方接着干，用 `--from-task`。
+
+## 知识中心
+
+中心的 `~/fleet/kb/` 是一组 Markdown 文件，放所有 Agent 都要用的通用知识：机器怎么连、账号、密钥、模型等。`fleet kb` 读写，后台「知识中心」页能看能改，只能读写 kb 目录里的 `.md`。内容只在中心，不进仓库。
+
+## 后台
+
+中心的 `/`。可以挂在反向代理的子路径下（页面里全用相对路径）。
+
+- 总览：要处理的活（等审批、24 小时内失败、跑超过 1 小时）、在干的活、机器表、最近任务和事件。
+- 机器：全部字段、可用 Agent、现查那台机器开着的会话、测连通、升级 runner、复制加入命令、移出机群。
+- 任务：筛选、搜索、按批次看；结果、往来、原文、执行过程（在干时每 5 秒刷新）、原始记录；追问、叫停、审批、再派一次、转派。
+- 事件、知识中心。
+
+## 安全
+
+- 中心默认没有登录：能连上端口的人都能派活。不在完全可信的网络里，一定要设令牌。
+- 各机默认 Agent 一般设成免审批模式，派出去的活能在那台机器上做任何事。
+- runner 用那台机器用户的登录环境（PATH、代理、API 配置）启动 Agent。
+- 知识中心是明文 Markdown。
+
+## 数据
+
+中心 `~/fleet/`：`nodes.json`（机器表）、`counter`、`tasks/`、`inbox.json`（还没确认的指令）、`kb/`、`events.jsonl`、`token`（可选）。
+每台机器 `~/fleet/`：`work/`（默认工作目录）、`runner/state.json`（在盯的活、发件箱、见过的指令）、`runner/acp/`（ACP 会话记录）、`runner.log`。
+
+## 中心接口（runner 用）
+
+| 接口 | 说明 |
+|---|---|
+| `POST /api/join`、`/api/heartbeat` | 加入、每 2 分钟心跳（带可用 Agent、runner 版本） |
+| `GET /api/nodes/<名>/inbox?wait=30&ack=<id,…>` | 取指令；`ack` 确认上一批。指令：`run` `send` `watch` `stop` `answer` `query` `upgrade` |
+| `POST /api/tasks/<编号>/report` | 回报：`status`（running / blocked / done / failed）、`session`、`result`、`ask`（待审批） |
+| `POST /api/replies/<id>` | 回答 `query`（sessions / logs / probe） |
+
+runner 的请求带 `X-Fleet-Node: <node_id>`，中心据此认机器；设了令牌时所有请求再带 `Authorization: Bearer <令牌>`。
 
 ## 排障
 
-- `fleet nodes` 里离线：看那台机器的 `~/fleet/report.log`，或手动 `fleet report`。
-- 派出去一直 `queued` 或 `failed`：中心日志 `journalctl --user -u fleet-registry`；连法是 relay 时先在中心试 `paseo ls --host '<配对链接>'`。
-- 数据都在中心 `~/fleet/`：`nodes.json`（节点表）、`counter`、`tasks/`、`kb/`、`events.jsonl`。
+- `fleet nodes` 里「runner 断」或离线：看那台机器的 `~/fleet/runner.log`；`fleet join`（不带参数）重装重启。
+- 派出去一直排队：那台机器的 runner 没连上，指令在中心 `inbox.json` 里等着。
+- 中心日志：`journalctl --user -u fleet-registry`。
+
+## License
+
+Apache-2.0

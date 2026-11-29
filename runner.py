@@ -560,6 +560,21 @@ def gather(config, backends=None):
     }
 
 
+def pull_code(config, env):
+    """git pull from where the code came from; if that cannot be reached (some
+    machines never get to GitHub), from the hub, which serves its own checkout."""
+    result = subprocess.run(["git", "-C", str(HERE), "pull", "--ff-only"], capture_output=True, text=True, timeout=180, env=env)
+    if result.returncode == 0:
+        return result
+    auth = ["-c", f"http.extraHeader=Authorization: Bearer {config['token']}"] if config.get("token") else []
+    fetched = subprocess.run(["git", *auth, "-C", str(HERE), "fetch", config["hub"].rstrip("/") + "/git/", "HEAD"],
+                             capture_output=True, text=True, timeout=180, env=env | {"no_proxy": "*", "NO_PROXY": "*"})
+    if fetched.returncode != 0:
+        result.stderr += "\nfrom the hub: " + fetched.stderr
+        return result
+    return subprocess.run(["git", "-C", str(HERE), "merge", "--ff-only", "FETCH_HEAD"], capture_output=True, text=True, timeout=60, env=env)
+
+
 # ---- the runner --------------------------------------------------------------
 
 class Runner:
@@ -841,8 +856,7 @@ class Runner:
             if not self.backends["acp"].live:
                 break
             time.sleep(10)
-        result = subprocess.run(["git", "-C", str(HERE), "pull", "--ff-only"], capture_output=True, text=True, timeout=120,
-                                env=self.env)
+        result = pull_code(self.config, self.env)
         log(f"upgrade: {(result.stdout + result.stderr).strip()[:300]}")
         if result.returncode != 0:
             return
