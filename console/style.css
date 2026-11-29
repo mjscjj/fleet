@@ -146,6 +146,8 @@ a.stat:hover b { text-decoration: underline; text-underline-offset: 3px; }
 .via-local { color: var(--ink); background: var(--sheet-sunk); }
 .via-direct { color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--rule-strong); }
 .via-relay { color: var(--ink-2); border: 1px dashed var(--rule-strong); line-height: 15px; }
+.via-runner { color: var(--ink); box-shadow: inset 0 0 0 1px var(--rule-strong); }
+.via-runner-off { color: var(--sig-fail, #b3261e); border: 1px dashed currentColor; line-height: 15px; }
 
 /* 心跳余量条：6 分钟离线窗口还剩多少 */
 .pulse { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -262,6 +264,8 @@ a.tick:hover { transform: scaleY(1.25); }
 
 .probe { font-size: 12px; padding: 6px 10px; border-radius: var(--r-m); }
 .probe-ok { background: rgba(47, 122, 77, 0.08); color: var(--sig-done); }
+.probe-wait { background: rgba(176, 120, 0, 0.08); color: var(--ink); margin: 0 16px 8px; }
+.probe-wait .actions { margin-top: 6px; }
 .probe-bad { background: rgba(180, 58, 48, 0.08); color: var(--sig-fail); overflow-wrap: anywhere; }
 
 /* 任务列表（选中任务后左列） */

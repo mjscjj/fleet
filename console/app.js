@@ -22,12 +22,25 @@ marked.use({
 });
 const md = (text) => ({ __html: marked.parse(text || '') });
 
-async function api(path, { method = 'GET', body, raw } = {}) {
+// 中心设了令牌时，第一次 401 问一次，存在这个浏览器里；同一批请求里别的 401 看到令牌已换就直接重试。
+const TOKEN_KEY = 'fleet-token';
+async function api(path, { method = 'GET', body, raw } = {}, retried = false) {
+  const token = localStorage.getItem(TOKEN_KEY);
+  const headers = body && raw === undefined ? { 'Content-Type': 'application/json' } : {};
+  if (token) headers.Authorization = 'Bearer ' + token;
   const res = await fetch('api/' + path, {
     method,
-    headers: body && raw === undefined ? { 'Content-Type': 'application/json' } : {},
+    headers,
     body: raw !== undefined ? raw : body ? JSON.stringify(body) : undefined,
   });
+  if (res.status === 401 && !retried) {
+    if (localStorage.getItem(TOKEN_KEY) === token) {
+      const typed = window.prompt('这个中心设了令牌，输入令牌（只存在这个浏览器里）');
+      if (!typed) throw new Error('没有令牌，看不了');
+      localStorage.setItem(TOKEN_KEY, typed.trim());
+    }
+    return api(path, { method, body, raw }, true);
+  }
   if (res.ok && (res.headers.get('Content-Type') || '').startsWith('text/')) return res.text();
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -39,14 +52,16 @@ const STATUS = {
 };
 const STATUS_ORDER = ['running', 'blocked', 'failed', 'done', 'stopped', 'queued'];
 const DONE = new Set(['done', 'failed', 'stopped']);
-const VIA = { local: '本机', direct: '直连', relay: '中转' };
+const VIA = { local: '本机', direct: '直连', relay: '中转', runner: '主动连', 'runner-off': 'runner 断' };
+// 有 runner 的机器自己来中心取活，不再看中心怎么连它。
+const way = (n) => (n.runner ? (n.runner_online ? 'runner' : 'runner-off') : n.via);
 const EVENT = {
   join: '加入', leave: '离开', removed: '移出', online: '上线', offline: '离线', ip: 'IP 变化', via: '连法变化',
   queued: '派活', running: '开干', blocked: '等审批', done: '完成', failed: '失败', stopped: '叫停',
-  reply: '追问', tidy_failed: '归档失败', kb: '知识中心',
+  reply: '追问', tidy_failed: '归档失败', kb: '知识中心', runner: 'runner', upgrade: '升级', answer: '审批', note: '备注',
 };
 const EVENT_TONE = {
-  offline: 'bad', failed: 'bad', tidy_failed: 'warn', blocked: 'warn', removed: 'warn',
+  offline: 'bad', failed: 'bad', tidy_failed: 'warn', blocked: 'warn', removed: 'warn', note: 'warn', runner: 'info', answer: 'info',
   done: 'good', online: 'good', join: 'good', running: 'info', queued: 'info', reply: 'info',
 };
 const LONG_RUN = 60 * 60 * 1000;
@@ -94,7 +109,7 @@ function taskSpan(t) {
   return start && end ? end - start : null;
 }
 const kbUrl = (path) => path.split('/').map(encodeURIComponent).join('/');
-const agentText = (a) => (a ? [a.provider, a.model].filter(Boolean).join('/') : '');
+const agentText = (a) => (a ? (a.backend ? a.backend + ':' : '') + [a.provider, a.model].filter(Boolean).join('/') : '');
 
 async function copy(text) {
   try {
@@ -315,7 +330,7 @@ function Overview({ data, act }) {
       <${Panel} title="要处理" count=${need.length}>
         ${need.length
           ? need.map((t) => html`<${TaskLine} t=${t} actions=${html`<span class="line-act">
-              ${t.status === 'blocked' && html`<span class="hint">去 ${t.to} 的 Paseo 里审批</span>`}
+              ${t.status === 'blocked' && html`<span class="hint">${t.backend === 'acp' ? '点开任务审批' : `去 ${t.to} 的 Paseo 里审批`}</span>`}
               ${t.status === 'failed' && html`<button class="btn btn-s" onClick=${(e) => redo(e, t)}>重派</button>`}
               ${t.status === 'running' && html`<button class="btn btn-s" onClick=${(e) => stop(e, t)}>叫停</button>`}
             </span>`} />`)
@@ -370,7 +385,7 @@ function NodeTable({ nodes, byNode, meta, compact, selected, act }) {
         const doing = mine.find((t) => !DONE.has(t.status));
         return html`<tr class=${(selected === n.name ? 'sel ' : '') + (n.online ? '' : 'is-off')} onClick=${() => go('/nodes/' + n.name)}>
           <td><span class="node-name"><${Dot} on=${n.online} /><b>${n.name}</b><span class="muted plat">${platform(n)}</span></span></td>
-          <td><${Via} via=${n.via} /></td>
+          <td><${Via} via=${way(n)} /></td>
           ${!narrow && html`<td><${Mono} title=${n.agent?.mode}>${agentText(n.agent)}<//></td>`}
           <td><${Pulse} node=${n} meta=${meta} /></td>
           <td class="num">${n.running || html`<span class="muted">0</span>`}</td>
@@ -409,13 +424,19 @@ function NodeDetail({ node, data, tasks, act }) {
   const [tab, setTab] = useState('info');
   const [probe, setProbe] = useState(null);
   const events = data.events.filter((e) => e.node === node.name);
-  const selfNode = data.nodes.find((n) => n.via === 'local');
+  const selfNode = data.nodes.find((n) => n.name === data.meta?.self);
   const hubIp = (selfNode?.ips || []).find((ip) => !ip.includes(':'));
   const a = node.agent || {};
   const joinCmd = `fleet join http://${hubIp || '<中心IP>'}:6780 --name ${node.name} --agent ${agentText(a)}${a.mode ? ' --mode ' + a.mode : ''}${Object.entries(node.labels || {}).map(([k, v]) => ` --label ${k}=${v}`).join('')}`;
   const runProbe = async () => {
     setProbe({ busy: true });
     try { setProbe(await api(`nodes/${node.name}/probe`, { method: 'POST', body: {} })); } catch (e) { setProbe({ ok: false, error: e.message }); }
+  };
+  const upgrade = async () => {
+    try {
+      const r = await api(`nodes/${node.name}/upgrade`, { method: 'POST', body: {} });
+      toast(r.online ? `${node.name} 的 runner 正在拉最新代码并重启` : `${node.name} 现在没连着，连上后会升级`);
+    } catch (e) { toast(e.message, 'bad'); }
   };
   const remove = async () => {
     if (!confirm(`把 ${node.name} 移出机群？\n\n它的心跳会被拒绝，派不了活；在那台机器上重新 fleet join 同一个名字就回来。`)) return;
@@ -424,7 +445,7 @@ function NodeDetail({ node, data, tasks, act }) {
   return html`<aside class="split-detail">
     <header class="detail-h">
       <div class="detail-title">
-        <${Dot} on=${node.online} /><h1>${node.name}</h1><${Via} via=${node.via} />
+        <${Dot} on=${node.online} /><h1>${node.name}</h1><${Via} via=${way(node)} />
         <span class="muted">${node.online ? '在线' : '离线'} · ${node.hostname || ''}</span>
         <span class="grow"></span>
         <a class="btn btn-ghost btn-s" href="#/nodes" aria-label="关闭">✕</a>
@@ -433,11 +454,16 @@ function NodeDetail({ node, data, tasks, act }) {
         <button class="btn btn-primary btn-s" disabled=${!node.online} onClick=${() => act.dispatch({ to: [node.name] })}>派活给它</button>
         <button class="btn btn-s" onClick=${runProbe} disabled=${probe?.busy}>${probe?.busy ? '连接中…' : '测连通'}</button><${Tip} k="测连通" />
         <button class="btn btn-s" onClick=${() => copy(joinCmd)} title=${joinCmd}>复制加入命令</button>
+        ${node.runner && html`<button class="btn btn-s" onClick=${upgrade}>升级 runner</button><${Tip} k="升级" />`}
         <span class="grow"></span>
         <button class="btn btn-s btn-danger" onClick=${remove}>移出机群</button><${Tip} k="移出机群" />
       </div>
       ${probe && !probe.busy && html`<div class=${'probe ' + (probe.ok ? 'probe-ok' : 'probe-bad')}>
-        ${probe.ok ? html`连上了 · ${VIA[probe.via] || probe.via}${probe.fell_back ? '（直连不通，改走中转）' : ''} · <b>${probe.ms} ms</b> · Paseo ${probe.version} · ${(probe.providers || []).join(' ')}` : html`连不上：${probe.error}`}
+        ${probe.ok
+          ? probe.via === 'runner'
+            ? html`连上了 · fleet runner ${probe.version} · <b>${probe.ms} ms</b> · Paseo ${probe.paseo_version || '无'} · ${(probe.agents || []).join(' ')}`
+            : html`连上了 · ${VIA[probe.via] || probe.via}${probe.fell_back ? '（直连不通，改走中转）' : ''} · <b>${probe.ms} ms</b> · Paseo ${probe.version} · ${(probe.providers || []).join(' ')}`
+          : html`连不上：${probe.error}`}
       </div>`}
     </header>
     <${Tabs} value=${tab} onChange=${setTab} tabs=${[['info', '概况'], ['tasks', '任务', tasks.length], ['agents', '实时 Agent'], ['events', '事件', events.length]]} />
@@ -451,7 +477,10 @@ function NodeDetail({ node, data, tasks, act }) {
         <${KV} rows=${[
           ['默认 Agent', html`<${Mono}>${agentText(a)}<//>`, '机器'],
           ['权限模式', a.mode && html`<${Mono}>${a.mode}<//>`],
-          ['连法', html`<${Via} via=${node.via} /> <span class="mono muted">${node.via === 'relay' ? '配对链接（不展示）' : node.endpoint || '本机 daemon'}</span>`, '连法'],
+          ['连法', node.runner
+            ? html`<${Via} via=${way(node)} /> <span class="mono muted">fleet runner ${node.runner} · ${node.runner_online ? (node.polled_ago != null ? `${node.polled_ago} 秒前来取过活` : '连着') : '最近没来取活'}</span>`
+            : html`<${Via} via=${node.via} /> <span class="mono muted">${node.via === 'relay' ? '配对链接（不展示）' : node.endpoint || '本机 daemon'}</span>`, '连法'],
+          ['可用 Agent', (node.agents || []).length ? node.agents.map((p) => html`<span class="label">${p}</span>`) : html`<span class="muted">没有 runner 上报</span>`, '可用 Agent'],
           ['Paseo 监听', html`<${Mono}>${node.listen}<//>`],
           ['IP', (node.ips || []).map((ip) => html`<div class="mono">${ip}</div>`)],
           ['平台', node.platform],
@@ -483,7 +512,7 @@ function LiveAgents({ node }) {
   items.sort((x, y) => (order[x.status] ?? 2) - (order[y.status] ?? 2));
   return html`<div>
     <div class="subbar">
-      <span class="muted">${state.busy ? '正在问 ' + node.name + ' 的 Paseo…' : state.error ? '' : `${items.length} 个，在跑 ${items.filter((i) => i.status === 'running').length}`}</span>
+      <span class="muted">${state.busy ? '正在问 ' + node.name + '…' : state.error ? '' : `${items.length} 个，在跑 ${items.filter((i) => i.status === 'running').length}`}</span>
       <${Tip} k="实时 Agent" /><span class="grow"></span>
       <button class="btn btn-s" onClick=${load} disabled=${state.busy}>刷新</button>
     </div>
@@ -606,7 +635,11 @@ function TaskDetail({ id, brief, data, act, back }) {
   if (!task) return html`<div class="split-detail"><${Empty}>加载中…<//></div>`;
 
   const done = DONE.has(task.status);
-  const canReply = done && Boolean(task.paseo_agent); // never dispatched → nothing to follow up with
+  const canReply = done && Boolean(task.session); // never dispatched → nothing to follow up with
+  const ask = (() => { try { return JSON.parse(task.ask || 'null'); } catch { return null; } })();
+  const answer = async (option) => {
+    try { await api(`tasks/${id}/answer`, { method: 'POST', body: { request: ask.id, option, from: FROM_CONSOLE } }); toast(`#${id} 已审批`); act.reload(); load(); } catch (e) { toast(e.message, 'bad'); }
+  };
   const span = taskSpan(task);
   const rounds = (task.history.match(/^### 追问/gm) || []).length;
   const send = async () => {
@@ -629,10 +662,16 @@ function TaskDetail({ id, brief, data, act, back }) {
           <button class="btn btn-s" disabled=${!canReply} title=${canReply ? '' : done ? '没派出去，不能追问，用「再派一次」' : '还在干的活不能追问，先等或者叫停'} onClick=${() => box.current?.focus()}>追问</button>
           <button class="btn btn-s" disabled=${done} onClick=${() => act.stop(task)}>叫停</button><${Tip} k="叫停" />
           <button class="btn btn-s" onClick=${() => act.redo(task)}>再派一次…</button>
+          <button class="btn btn-s" onClick=${() => act.dispatch({ to: [], from_task: task.id, title: '' })}>转派…</button><${Tip} k="转派" />
           <span class="grow"></span>
           <button class="btn btn-s btn-ghost" onClick=${() => copy(`fleet show ${task.id}`)}>复制 fleet show</button>
         </div>
       </header>
+      ${task.status === 'blocked' && html`<div class="probe probe-wait">
+        ${ask
+          ? html`<b>等审批</b> <span class="mono">${ask.title}</span><div class="actions">${ask.options.map((o) => html`<button class=${'btn btn-s' + (/allow|approve/i.test(o.kind + o.id) && !/always|amend/i.test(o.kind + o.id) ? ' btn-primary' : '')} onClick=${() => answer(o.id)}>${o.name}</button>`)}</div>`
+          : html`<b>等审批</b> 去 ${task.to} 的 Paseo 里点`}
+      </div>`}
       <${Tabs} value=${tab} onChange=${setTab} tabs=${[
         ['result', done ? '结果' : '结果（还没完成）'], ['history', '往来', rounds || ''], ['prompt', '任务原文'], ['logs', '过程'], ['raw', '原始记录'],
       ]} />
@@ -664,7 +703,8 @@ function TaskDetail({ id, brief, data, act, back }) {
         ['结束', task.finished && html`<${Mono}>${full(ts(task.finished))}<//>`],
         task.batch && ['批次', html`<a href=${href('/tasks', { batch: task.batch })}>${task.batch}</a>`, '批次'],
         ['工作目录', html`<${Mono}>${task.cwd}<//>`, '工作目录'],
-        ['Paseo Agent', task.paseo_agent && html`<button class="mono linkish" title="复制" onClick=${() => copy(task.paseo_agent)}>${task.paseo_agent.slice(0, 8)}</button>`, '归档'],
+        ['会话', task.session && html`<span class="mono muted">${task.backend || 'paseo'} · </span><button class="mono linkish" title="复制" onClick=${() => copy(task.session)}>${task.session.slice(0, 8)}</button>`, '归档'],
+        task.from_task && ['转派自', html`<a href=${href('/tasks/' + task.from_task)}>#${task.from_task}</a>`, '转派'],
       ]} />
     </aside>
   </div>`;
@@ -678,6 +718,12 @@ function TaskLogs({ task }) {
     try { setState({ ...(await api(`tasks/${task.id}/logs?tail=${tail}`)) }); } catch (e) { setState({ error: e.message }); }
   };
   useEffect(() => { load(); }, [task.id, tail, task.status]);
+  // 还在干就每 5 秒刷一次，看得到它正在做什么。
+  useEffect(() => {
+    if (DONE.has(task.status)) return undefined;
+    const timer = setInterval(() => document.hidden || api(`tasks/${task.id}/logs?tail=${tail}`).then((r) => setState(r)).catch(() => {}), 5000);
+    return () => clearInterval(timer);
+  }, [task.id, tail, task.status]);
   const items = state.items || [];
   return html`<div class="logs">
     <div class="subbar">
@@ -830,16 +876,18 @@ function Dispatch({ draft, data, onClose, reload }) {
   const online = data.nodes.filter((n) => n.online).map((n) => n.name);
   const submit = async (e) => {
     e.preventDefault();
-    if (!to.length || !prompt.trim()) return;
+    if (!to.length || (!prompt.trim() && !draft.from_task)) return;
     setBusy(true);
     const body = { to, prompt, from: FROM_CONSOLE };
+    if (draft.from_task) body.from_task = draft.from_task;
     if (title.trim()) body.title = title.trim();
     if (cwd.trim() && !session) body.cwd = cwd.trim();
     if (keep) body.keep = true;
     if (session && single) body.session = session;
     if (agent.trim() && !body.session) {
-      const [provider, ...model] = agent.trim().split('/');
-      body.agent = { provider, ...(model.length ? { model: model.join('/') } : {}), ...(mode.trim() ? { mode: mode.trim() } : {}) };
+      const m = /^([a-z]+):(.+)$/.exec(agent.trim());
+      const [provider, ...model] = (m ? m[2] : agent.trim()).split('/');
+      body.agent = { ...(m ? { backend: m[1] } : {}), provider, ...(model.length ? { model: model.join('/') } : {}), ...(mode.trim() ? { mode: mode.trim() } : {}) };
     }
     try {
       const made = await api('tasks', { method: 'POST', body });
@@ -854,7 +902,7 @@ function Dispatch({ draft, data, onClose, reload }) {
   };
   return html`<dialog ref=${dialog} class="dialog" onClose=${onClose} onCancel=${onClose}>
     <form onSubmit=${submit}>
-      <header class="dialog-h"><h2>派活</h2><${Tip} k="派活" /><span class="grow"></span><button type="button" class="btn btn-ghost btn-s" onClick=${onClose}>✕</button></header>
+      <header class="dialog-h"><h2>${draft.from_task ? `转派 #${draft.from_task}` : '派活'}</h2><${Tip} k=${draft.from_task ? '转派' : '派活'} /><span class="grow"></span><button type="button" class="btn btn-ghost btn-s" onClick=${onClose}>✕</button></header>
       <div class="field">
         <div class="field-h"><label>派给</label><span class="muted">${to.length ? `选了 ${to.length} 台${to.length > 1 ? '，每台一个活，同一批次' : ''}` : '选一台或多台'}</span><span class="grow"></span>
           <button type="button" class="linkish" onClick=${() => setTo(online)}>全选在线</button><button type="button" class="linkish" onClick=${() => setTo([])}>清空</button></div>
@@ -867,16 +915,16 @@ function Dispatch({ draft, data, onClose, reload }) {
         </div>
       </div>
       <div class="field">
-        <div class="field-h"><label>任务</label><span class="muted">目标、背景、输入在哪、交付什么、怎么算做完</span></div>
-        <textarea ref=${promptBox} class="input prompt" rows="12" required value=${prompt} onInput=${(e) => setPrompt(e.target.value)} placeholder="对方看不到你的对话和文件，写到它单独也能干完。支持 Markdown。"></textarea>
+        <div class="field-h"><label>${draft.from_task ? '补充说明' : '任务'}</label><span class="muted">${draft.from_task ? `#${draft.from_task} 的原文、往来和最新结果会一起带过去；这里写接着要做什么（可不填）` : '目标、背景、输入在哪、交付什么、怎么算做完'}</span></div>
+        <textarea ref=${promptBox} class="input prompt" rows=${draft.from_task ? 5 : 12} required=${!draft.from_task} value=${prompt} onInput=${(e) => setPrompt(e.target.value)} placeholder="对方看不到你的对话和文件，写到它单独也能干完。支持 Markdown。"></textarea>
       </div>
       <div class="field">
-        <div class="field-h"><label>标题</label><span class="muted">不填就用任务第一行</span></div>
+        <div class="field-h"><label>标题</label><span class="muted">${draft.from_task ? '不填就用补充说明第一行' : '不填就用任务第一行'}</span></div>
         <input class="input" value=${title} onInput=${(e) => setTitle(e.target.value)} />
       </div>
       ${more ? html`<div class="field-row">
           <div class="field"><div class="field-h"><label>工作目录</label><${Tip} k="工作目录" /></div><input class="input mono" placeholder=${session ? '用那个会话自己的目录' : '对方机器上的路径，默认 ~/fleet/work'} value=${session ? '' : cwd} disabled=${Boolean(session)} onInput=${(e) => setCwd(e.target.value)} /></div>
-          <div class="field"><div class="field-h"><label>换 Agent</label></div><input class="input mono" placeholder=${session ? '用那个会话自己的 Agent' : 'provider/model，默认用对方的'} value=${session ? '' : agent} disabled=${Boolean(session)} onInput=${(e) => setAgent(e.target.value)} /></div>
+          <div class="field"><div class="field-h"><label>换 Agent</label></div><input class="input mono" placeholder=${session ? '用那个会话自己的 Agent' : '[后端:]provider/model，默认用对方的'} value=${session ? '' : agent} disabled=${Boolean(session)} onInput=${(e) => setAgent(e.target.value)} /></div>
           <div class="field"><div class="field-h"><label>权限模式</label></div><input class="input mono" placeholder="换 Agent 时才用" value=${session ? '' : mode} onInput=${(e) => setMode(e.target.value)} disabled=${Boolean(session) || !agent.trim()} /></div>
         </div>
         <div class="field-row">
@@ -892,7 +940,7 @@ function Dispatch({ draft, data, onClose, reload }) {
       <footer class="dialog-f">
         <span class="muted">记录人：${FROM_CONSOLE}</span><span class="grow"></span>
         <button type="button" class="btn" onClick=${onClose}>取消</button>
-        <button class="btn btn-primary" disabled=${busy || !to.length || !prompt.trim()}>${busy ? '派出中…' : to.length > 1 ? `派给 ${to.length} 台` : '派出去'}</button>
+        <button class="btn btn-primary" disabled=${busy || !to.length || (!prompt.trim() && !draft.from_task)}>${busy ? '派出中…' : to.length > 1 ? `派给 ${to.length} 台` : '派出去'}</button>
       </footer>
     </form>
   </dialog>`;
