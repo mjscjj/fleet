@@ -516,7 +516,7 @@ def answer_task(task_id, data):
     if data.get("option") not in [o.get("id") for o in ask.get("options") or []]:
         raise ValueError("没有这个选项")
     enqueue(meta["to"], {"type": "answer", "task": int(task_id), "round": int(meta.get("rounds") or 1), "session": meta["session"],
-                         "backend": meta.get("backend") or "acp", "request": data["request"], "option": data["option"]})
+                         "backend": meta.get("backend") or "paseo", "request": data["request"], "option": data["option"]})
     choice = next((o.get("name") for o in ask["options"] if o.get("id") == data["option"]), data["option"])
     event("answer", meta["to"], int(task_id), f"{data.get('from') or 'console'} 审批：{choice}")
     with lock:

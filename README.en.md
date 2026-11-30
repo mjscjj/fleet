@@ -108,7 +108,7 @@ Machines: `FLEET_CONFIG` (default `~/.config/fleet/node.json`), `FLEET_DATA` (de
 - **30-second long polls.** Some networks silently drop connections that stay idle for around five minutes; under 30 seconds was solid. Commands are deleted only once acknowledged, so a dropped one is resent, never lost.
 - **Sessions do not move between machines.** They are tied to paths and environment and differ between CLIs. Handoffs and transfers carry the record and a note into a new session.
 - **One process per ACP turn.** The agent exits when the turn ends and the next turn loads the session again. A runner restart therefore interrupts only a turn in flight, and a follow-up continues it.
-- Approvals in Paseo sessions are answered in that machine's Paseo; ACP approvals are answered through the hub.
+- Approvals: default agents run in never-ask modes, but some tools still ask; Paseo and ACP sessions alike are answered through the hub (`fleet answer`, or the buttons on the task in the console).
 - ACP session records in `~/fleet/runner/acp/` are never pruned.
 - The hub is a single process with file storage: fine for a personal or small-team fleet of a few to a few dozen machines.
 

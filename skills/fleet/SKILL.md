@@ -19,7 +19,7 @@ fleet run <机器> "任务" [--wait]     # 任务长就写 - 从标准输入读�
 fleet reply <编号> "追问" [--wait]   # 干完后让同一个会话接着干，它记得上下文
 fleet stop <编号>                   # 叫停；对方不在线就等它连上再停
 fleet run <机器> "任务" --agent acp:claude/claude-opus-5 --mode bypassPermissions   # 换 Agent
-fleet show <编号> / fleet answer <编号> <选项>   # 卡在审批上时看选项、替它回答（只对 acp 会话；paseo 会话的审批要去那台机器的 Paseo 里点，告诉用户）
+fleet show <编号> / fleet answer <编号> <选项>   # 卡在审批上时看选项、替它回答；拿不准该不该批就问用户
 ```
 
 对方看不到你的对话和文件。任务（交接也一样）要写到它单独也能干完、知道怎么算做完；路径写对方机器上的，要在某个仓库里干就写明路径或加 `--cwd`。

@@ -218,8 +218,27 @@ class PaseoLocal:
         self.call(["stop", session])
 
     def state(self, session):
+        """(status, the approval it waits on or None), the same shape as the ACP backend."""
         state = self.call(["inspect", session, "--json"])
-        return (state.get("Status") or "").lower(), bool(state.get("PendingPermissions"))
+        status = (state.get("Status") or "").lower()
+        if not state.get("PendingPermissions"):
+            return status, None
+        pending = [p for p in self.call(["permit", "ls", "--json"], timeout=60) if p.get("agentId") == session]
+        if not pending:
+            return status, None
+        request = pending[0]
+        title = " · ".join(x for x in (request.get("name"), request.get("description")) if x and x != "-")
+        try:  # Paseo names only the tool; what it is about to run is in the newest tool call of its log
+            calls = [i for i in self.call(["logs", session, "--json", "--tail", "10"]).get("items", []) if i.get("type") == "tool_call"]
+            detail = (calls[-1].get("detail") or {}) if calls else {}
+            what = detail.get("command") or detail.get("text") or detail.get("path") or ""
+            if what:
+                title = f"{title} · {what}"
+        except Exception:
+            pass
+        return status, {"id": request["id"], "title": title[:500],
+                        "options": [{"id": "allow", "name": "允许", "kind": "allow_once"},
+                                    {"id": "deny", "name": "拒绝", "kind": "reject_once"}]}
 
     def replies(self, session):
         logs = self.call(["logs", session, "--json"])
@@ -257,7 +276,7 @@ class PaseoLocal:
                     self.call(["project", "delete", project["projectId"]])
 
     def answer(self, session, request, option):
-        raise RuntimeError("Paseo 会话的审批去那台机器的 Paseo 里点")
+        self.call(["permit", "allow" if option == "allow" else "deny", session, request])
 
 
 class Turn:
@@ -911,10 +930,10 @@ class Runner:
                 if not keep:
                     self.close(backend, task, session)
                 return
-            current = "blocked" if ask else "running"
-            if current != last:
-                if last is not None or current == "blocked":
-                    self.report(task, round_no, current, ask=ask if isinstance(ask, dict) else None)
+            current = ("blocked", ask.get("id")) if ask else ("running", None)
+            if current != last:  # a new approval counts as a change even while already waiting
+                if last is not None or ask:
+                    self.report(task, round_no, current[0], ask=ask)
                 last = current
         self.report(task, round_no, "failed", result="超过 6 小时没有结束，不再等待；Agent 可能还在跑，去那台机器上看")
 
@@ -956,7 +975,7 @@ class Runner:
 
     def answer(self, command):
         try:
-            self.backend(command.get("backend") or "acp").answer(command["session"], command["request"], command["option"])
+            self.backend(command.get("backend") or "paseo").answer(command["session"], command["request"], command["option"])
         except Exception as error:
             self.report(str(command["task"]), command.get("round"), None, note=f"审批没送到：{error}"[:300])
 

@@ -328,7 +328,7 @@ function Overview({ data, act }) {
       <${Panel} title="要处理" count=${need.length}>
         ${need.length
           ? need.map((t) => html`<${TaskLine} t=${t} actions=${html`<span class="line-act">
-              ${t.status === 'blocked' && html`<span class="hint">${t.backend === 'acp' ? '点开任务审批' : `去 ${t.to} 的 Paseo 里审批`}</span>`}
+              ${t.status === 'blocked' && html`<span class="hint">点开任务审批</span>`}
               ${t.status === 'failed' && html`<button class="btn btn-s" onClick=${(e) => redo(e, t)}>重派</button>`}
               ${t.status === 'running' && html`<button class="btn btn-s" onClick=${(e) => stop(e, t)}>叫停</button>`}
             </span>`} />`)
@@ -659,7 +659,7 @@ function TaskDetail({ id, brief, data, act, back }) {
       ${task.status === 'blocked' && html`<div class="probe probe-wait">
         ${ask
           ? html`<b>等审批</b> <span class="mono">${ask.title}</span><div class="actions">${ask.options.map((o) => html`<button class=${'btn btn-s' + (/allow|approve/i.test(o.kind + o.id) && !/always|amend/i.test(o.kind + o.id) ? ' btn-primary' : '')} onClick=${() => answer(o.id)}>${o.name}</button>`)}</div>`
-          : task.backend === 'acp' ? html`<b>等审批</b> 已回答，等它接着干` : html`<b>等审批</b> 去 ${task.to} 的 Paseo 里点`}
+          : html`<b>等审批</b> 已回答，等它接着干`}
       </div>`}
       <${Tabs} value=${tab} onChange=${setTab} tabs=${[
         ['result', done ? '结果' : '结果（还没完成）'], ['history', '往来', rounds || ''], ['prompt', '任务原文'], ['logs', '过程'], ['raw', '原始记录'],
