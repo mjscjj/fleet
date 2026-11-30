@@ -5,8 +5,9 @@ on this machine, and reports back. The hub never connects to a machine; every
 connection starts here, so a Mac nobody can SSH into, a container, or a box
 whose IP keeps moving all work the same way.
 
-What it can be handed: run a task, send a follow-up, watch a session, stop,
-answer an approval, answer a query (sessions / logs / probe), upgrade itself.
+What it can be handed: run a task, send a follow-up, stop, answer an approval,
+answer a query (sessions / logs / probe), upgrade itself. After a restart it
+watches again the Paseo sessions it was watching.
 Every command carries an id; the runner acknowledges ids on its next poll and
 ignores ids it has already seen, so a reply lost on the way (some networks drop
 an idle connection silently) is simply sent again. Reports to the hub go
@@ -373,7 +374,7 @@ class Turn:
             # Only once the process is gone and the record is on disk does the session
             # read as idle: a follow-up sent right after "done" must not find it busy.
             try:
-                self.conn.close()
+                self.conn.close(tree=self.cancelled)
                 with self.lock:
                     self.record["status"], self.record["error"] = final, error
                 self.save()
@@ -394,7 +395,7 @@ class Turn:
         if self.thread:
             self.thread.join(15)
         if self.thread and self.thread.is_alive():
-            self.conn.close()
+            self.conn.close(tree=True)
             self.thread.join(5)
 
     def kill(self):
@@ -612,8 +613,10 @@ def gather(config, backends=None):
 def pull_code(config, env):
     """Take the hub's own checkout (it serves it at /git/): every machine runs what
     the hub runs, and only ever needs to reach the hub."""
-    auth = ["-c", f"http.extraHeader=Authorization: Bearer {config['token']}"] if config.get("token") else []
-    fetched = subprocess.run(["git", "-c", "http.proxy=", *auth, "-C", str(HERE), "fetch", config["hub"].rstrip("/") + "/git/", "HEAD"],
+    if config.get("token"):  # through the environment, so it never shows on a command line
+        env = env | {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
+                     "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {config['token']}"}
+    fetched = subprocess.run(["git", "-c", "http.proxy=", "-C", str(HERE), "fetch", config["hub"].rstrip("/") + "/git/", "HEAD"],
                              capture_output=True, text=True, timeout=180, env=env)
     if fetched.returncode != 0:
         return fetched
@@ -751,9 +754,6 @@ class Runner:
     def poll(self):
         acks, quiet = [], 0
         while True:
-            if self.draining:  # upgrading: leave new work queued on the hub for the new code
-                time.sleep(2)
-                continue
             try:
                 query = urllib.parse.urlencode({"wait": POLL_WAIT, "ack": ",".join(acks)})
                 try:
@@ -766,8 +766,11 @@ class Runner:
                     log(f"poll: {error}")
                     time.sleep(2 * quiet)
                     continue
-                acks = []
+                acks, deferred = [], False
                 for command in commands or []:
+                    if self.draining and command.get("type") not in ("stop", "answer", "query"):
+                        deferred = True  # upgrading: new work waits on the hub for the new code
+                        continue
                     acks.append(command["id"])
                     with self.lock:
                         if command["id"] in self.state["seen"]:
@@ -775,6 +778,8 @@ class Runner:
                         self.state["seen"].append(command["id"])
                         self.save()
                     self.dispatch(command)
+                if deferred:
+                    time.sleep(5)  # what was left is handed out again at once; do not spin on it
             except Exception as error:  # whatever happens, keep asking
                 log(f"poll failed: {error}")
                 time.sleep(5)
@@ -817,6 +822,9 @@ class Runner:
                 baseline = 0
                 self.track(task, round_no, **entry, session=session, delivered=True, baseline=baseline)
                 self.report(task, round_no, "running", session=session, backend=backend.name, started=True)
+                missed = backend.load(session).get("missed") if backend.name == "acp" else None
+                if missed:  # say so: a mode that did not take usually means stopping at every approval
+                    self.report(task, round_no, None, note=f"{'、'.join(missed)} 没设上（这个 Agent 不认），按它自己的默认跑")
                 if self.stopped(task, round_no):  # stopped while the session was being created
                     backend.stop(session)
                     if not keep:
@@ -984,8 +992,10 @@ class Runner:
         try:
             for _ in range(720):  # up to an hour
                 with self.lock:
-                    starting = self.starting
-                if not starting and not self.backends["acp"].live:
+                    # An ACP task is done only once its result is reported (it leaves `tasks`),
+                    # not when its turn ends: the watcher may not have looked yet.
+                    busy = self.starting or any(t.get("backend") == "acp" for t in self.state["tasks"].values())
+                if not busy:
                     break
                 time.sleep(5)
             result = pull_code(self.config, self.env)

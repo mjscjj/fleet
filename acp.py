@@ -105,11 +105,23 @@ class Connection:
         signal_all(self.proc.pid, signal.SIGKILL)
         self.closed.set()
 
-    def close(self):
-        """End the agent and everything it started. Agents run tool commands in
-        process groups of their own, and an agent ended before it cleans up leaves
-        them running; so the whole tree goes, not just the agent's group."""
+    def close(self, tree=False):
+        """End the agent. With tree=True (a stop) everything it started goes too:
+        agents run tool commands in process groups of their own, and one ended
+        before it cleans up leaves them running. After a turn that simply finished,
+        only the agent's own group goes, so what it left running on purpose stays."""
         if self.proc.poll() is None:
+            if not tree:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                    self.proc.wait(5)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                self.closed.set()
+                return
             tree = signal_all(self.proc.pid, signal.SIGTERM)
             try:
                 self.proc.wait(5)

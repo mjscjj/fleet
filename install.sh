@@ -2,7 +2,7 @@
 # Install fleet, then set up the hub or join a fleet.
 #
 #   curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh -s -- hub
-#   curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh -s -- join http://HUB:6780 --name NAME --agent PROVIDER/MODEL [...]
+#   curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh -s -- join http://HUB:6780 --name NAME --agent [BACKEND:]PROVIDER/MODEL [...]
 #
 # FLEET_DIR (default ~/.local/fleet) and FLEET_REPO override where the code goes and comes from.
 set -e
@@ -38,13 +38,13 @@ case "$1" in
     else
       echo "no systemd user session here; run the hub yourself: python3 $DIR/registry.py  (FLEET_PORT, FLEET_HOME, FLEET_TOKEN)"
     fi
-    echo "now join every machine, this one too: fleet join http://<this host>:6780 --name <name> --agent <provider/model>"
+    echo "now join every machine, this one too: fleet join http://<this host>:6780 --name <name> --agent <[backend:]provider/model>"
     ;;
   join)
     shift
     exec "$DIR/fleet" join "$@"
     ;;
   *)
-    echo "installed to $DIR; next: fleet join <hub> --name <name> --agent <provider/model>  (or: install.sh hub)"
+    echo "installed to $DIR; next: fleet join <hub> --name <name> --agent <[backend:]provider/model>  (or: install.sh hub)"
     ;;
 esac

@@ -43,7 +43,7 @@
 | `acp.py` | 每台机器 | 最小的 ACP 客户端（stdio 上的 JSON-RPC） |
 | `console/` | 中心 | 后台页面（Preact + htm、marked，都在 `console/vendor/`） |
 | `docs/help.md` | 中心 | 后台每个 ⓘ 的说明 |
-| `skills/fleet/SKILL.md` | 每台机器 | 告诉 Agent 怎么看机群、派活、交接、收到机群任务怎么交结果；`fleet join` 时软链进 `~/.agents/skills` 等目录 |
+| `skills/fleet/SKILL.md` | 每台机器 | 告诉 Agent 怎么看机群、派活、交接（交结果的要求由中心写在每个任务的提示里）；`fleet join` 时软链进 `~/.agents/skills` 等目录 |
 | `systemd/` | 中心 | 中心的用户服务；给连不到中心的机器开反向 SSH 隧道的服务 |
 | `install.sh` | 任意 | 一条命令装中心或加入机群 |
 
@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh -s -- join http://<中心>:6780 \
-  --name dev1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions [--token <令牌>] [--label net=intranet]
+  --name dev1 --agent claude/claude-opus-5 --mode bypassPermissions [--token <令牌>] [--label net=intranet]
 ```
 
 想让这台机器的会话也出现在 Paseo App 里，加 `--with-paseo`：从 npm 把 Paseo 装进 `~/.local/share/fleet/paseo`（要 Node.js 20.11+，不动全局 npm），启动它的后台进程，本机有 TRAE CLI 就顺手登记进 Paseo（Paseo 自己只认得 Claude Code、Codex、Cursor 这些），以后后台进程停了 runner 会拉起来。手机上要看，再执行一次它提示的 `paseo daemon pair --relay` 配对（这一步会打开 Paseo 自己的中转，fleet 本身不需要）。
@@ -72,16 +72,16 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
 
 **连不到中心、但中心连得到的机器**（比如一台公网机器）：中心配好免密 SSH 和别名，然后 `ln -sf ~/.local/fleet/systemd/fleet-tunnel@.service ~/.config/systemd/user/ && systemctl --user enable --now fleet-tunnel@<别名>`，那台机器用 `http://127.0.0.1:6780` 加入。
 
-**升级**：先升级中心：`git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`。再 `fleet upgrade --all`，各台 runner 会换成中心现在这份代码并原地重启：已经在跑的 Paseo 会话不受影响，自己开的 ACP 会话等这一轮干完再重启。中心在 `/git/` 用 git 的普通 HTTP 协议提供它自己这份代码（只读，设了令牌就要令牌），runner 只从这里拉。所以每台机器只需要连得到中心，跑的也一定是中心那一版。
+**升级**：先升级中心：`git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`。再 `fleet upgrade --all`，各台 runner 会换成中心现在这份代码并原地重启：已经在跑的 Paseo 会话不受影响，自己开的 ACP 会话等这一轮干完再重启。中心在 `/git/` 用 git 的普通 HTTP 协议提供它自己这份代码（只读，设了令牌就要令牌），runner 只从这里拉，所以每台机器只需要连得到中心。ACP 会话最多等 1 小时，到点还没干完就强制结束。拉不下来时（比如那台机器的代码被人改过）不会升级，原因只写在它的 `runner.log` 里。连不到 GitHub 的新机器，安装时可以直接从中心拉代码：`FLEET_REPO=http://<中心>:6780/git/ sh install.sh join …`（中心设了令牌时不行）。
 
 ## Agent 和后端
 
-Agent 写成 `[后端:]provider/model`，比如 `traecli/gpt-6.1-sol/high`、`acp:claude/claude-opus-5`、`acp:codex/gpt-6.1-sol[high]`。不写后端时，装了 Paseo 的机器用 `paseo`，否则用 `acp`。
+Agent 写成 `[后端:]provider/model`，比如 `claude/claude-opus-5`、`acp:codex/<模型>/high`、`acp:cursor/<模型>`。`fleet join --agent` 不写后端时，装了 Paseo 的机器用 `paseo`，否则用 `acp`；`fleet run --agent` 不写后端时，沿用那台机器默认 Agent 的后端。
 
 - **paseo**：runner 在本机调 `paseo` 命令开会话，会话在 Paseo App 里也看得到、能接手。provider 和模型名按 `paseo provider models <provider>` 写。
 - **acp**：runner 自己起 ACP Agent，每一轮一个进程，会话记录在 `~/fleet/runner/acp/`。内置四种：`traecli`（`traecli acp serve`）、`cursor`（`cursor-agent acp`）、`claude`（`claude-agent-acp`）、`codex`（`codex-acp`）。TRAE CLI 和 Cursor CLI 自带 ACP，装好登录就能用；Claude Code 和 Codex 要用 `fleet acp-install` 装适配器（要 npm）。Cursor 没有“从不询问”的权限模式，派活时写 `--mode force` 会给它加上 `--force`，否则每条命令都要审批。别的 ACP Agent 在 `node.json` 里加 `"acp": {"gemini": ["gemini", "--experimental-acp"]}`。
 
-模型和权限模式用 Agent 自己报的选项设置：模型名在它的模型列表里就直接用；Cursor 这类带参数的模型名（`gpt-5.6-sol[context=272k,…]`）只写前半段，唯一匹配到的那个就用；否则把结尾的 `/high`、`[high]` 当推理强度。账号没开通的模型，Agent 会直接回一句提示（Cursor 是 “Check your settings to continue”），换一个就行。每台机器能用哪些 Agent 看 `fleet nodes --json` 里的 `agents`，或后台的「可用 Agent」。
+模型和权限模式用 Agent 自己报的选项设置：模型名在它的模型列表里就直接用；Cursor 这类带参数的模型名（`gpt-5.6-sol[context=272k,…]`）只写前半段，唯一匹配到的那个就用；否则把结尾的 `/high` 拆出来当推理强度。模型或模式对不上时不会报错，Agent 按它自己的默认跑，同时任务里会记一条备注说哪个没设上（模式没设上通常意味着每条命令都要审批）。账号没开通的模型，Agent 会直接回一句提示（Cursor 是 “Check your settings to continue”），换一个就行。每台机器能用哪些 Agent 看 `fleet nodes --json` 里的 `agents`，或后台的「可用 Agent」。
 
 中心不运行 Agent、也不决定用哪个：默认 Agent 是每台机器 `fleet join --agent` 定的，派活时可以 `--agent` 换。
 
@@ -135,13 +135,14 @@ fleet upgrade [机器 ...|--all]             让 runner 升级并重启
 | `install.sh` | `FLEET_DIR`、`FLEET_REPO` | 代码装到哪、从哪拉 |
 | `node.json` | `hub`、`name`、`node_id` | 中心地址、本机名字、身份（`fleet join` 写，别手改 `node_id`） |
 | | `agent` | 默认 Agent：`backend`、`provider`、`model`、`mode` |
-| | `token`、`labels`、`paseo`、`path` | 令牌、标签、`paseo` 命令路径、补充到 PATH 的目录 |
+| | `token`、`labels`、`paseo`、`path` | 令牌、标签、`paseo` 命令路径、补充到 PATH 的目录（只在改过时才写） |
+| | `paseo_managed` | `--with-paseo` 装的 Paseo，runner 负责让它一直在跑 |
 | | `acp` | 额外或覆盖的 ACP 命令，如 `{"gemini": ["gemini", "--experimental-acp"]}` |
 
 ## 数据
 
 中心 `~/fleet/`：`nodes.json`（机器表）、`counter`、`tasks/`、`inbox.json`（还没确认的指令）、`kb/`、`events.jsonl`、`token`（可选）。
-每台机器 `~/fleet/`：`work/`（默认工作目录）、`runner.log`、`runner/state.json`（在盯的活、发件箱、见过的指令）、`runner/acp/`（ACP 会话记录）、`runner/acp-agents.log`（ACP Agent 的标准错误输出）、`runner/runner.pid`、`runner/runner.lock`。
+每台机器 `~/fleet/`：`work/`（默认工作目录）、`runner.log`、`runner/state.json`（在盯的活、发件箱、见过的指令）、`runner/acp/`（ACP 会话记录）、`runner/acp-agents.log`（ACP Agent 的标准错误输出）、`runner/runner.pid`、`runner/runner.lock`；`~/.local/share/fleet/acp/`（Claude Code / Codex 的 ACP 适配器）、`~/.local/share/fleet/paseo/`（`--with-paseo` 装的 Paseo）。
 
 ## 中心接口
 
@@ -150,8 +151,8 @@ runner 用的：
 | 接口 | 说明 |
 |---|---|
 | `POST /api/join`、`/api/heartbeat`、`/api/leave` | 加入、每 2 分钟心跳（带可用 Agent、runner 版本）、离开 |
-| `GET /api/nodes/<名>/inbox?wait=30&ack=<id,…>` | 取指令，`ack` 确认上一批。指令：`run` `send` `watch` `stop` `answer` `query` `upgrade` |
-| `POST /api/tasks/<编号>/report` | 回报：`status`（running / blocked / done / failed）、`session`、`backend`、`result`、`ask`（待审批）、`note` |
+| `GET /api/nodes/<名>/inbox?wait=30&ack=<id,…>` | 取指令，`ack` 确认上一批。指令：`run` `send` `stop` `answer` `query` `upgrade` |
+| `POST /api/tasks/<编号>/report` | 回报：`round`（只认当前这一轮）、`status`（running / blocked / done / failed）、`started`、`session`、`backend`、`result`、`ask`（待审批）、`note` |
 | `POST /api/replies/<id>` | 回答 `query`（sessions / logs / probe） |
 | `GET /git/…` | 中心这份代码，git 普通 HTTP 协议，升级用 |
 
@@ -187,16 +188,16 @@ runner 的请求带 `X-Fleet-Node: <node_id>`，中心据此认机器，只认�
 FLEET_HOME=/tmp/fleet-hub FLEET_PORT=16795 python3 registry.py &
 # 测试机器：独立的配置和数据目录；--no-service 不装 cron / launchd、不动技能软链
 export FLEET_CONFIG=/tmp/fleet-t1/node.json FLEET_DATA=/tmp/fleet-t1/data
-./fleet join http://127.0.0.1:16795 --name t1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions --no-service
+./fleet join http://127.0.0.1:16795 --name t1 --agent acp:claude/claude-opus-5 --mode bypassPermissions --no-service
 ./fleet runner &
 ./fleet run t1 "只回复 OK" --wait
 ```
 
-在一个 Paseo 会话里起测试中心或 runner 时，环境里会有 `PASEO_WORKSPACE_ID` 等变量，代码会自己剔除，不用管。没有测试框架；改完至少跑一遍派活、追问、叫停，用 ACP 再跑一遍审批（`--mode default` 让它写工作区外的文件）。
+默认 Agent 用 `acp:` 后端，测试就不会在本机正在用的 Paseo 里开会话。在一个 Paseo 会话里起测试中心或 runner 时，环境里会有 `PASEO_WORKSPACE_ID` 等变量，代码会自己剔除，不用管。没有测试框架；改完至少跑一遍派活、追问、叫停，用 ACP 再跑一遍审批（`--mode default` 让它写工作区外的文件）。
 
 ## 排障
 
-- `fleet nodes` 里「runner 断」或离线：看那台机器的 `~/fleet/runner.log`；`fleet join`（不带参数）重装重启。
+- `fleet nodes` 里离线（它的 runner 最近 90 秒没来取活）：看那台机器的 `~/fleet/runner.log`；`fleet join`（不带参数）重装重启。
 - 派出去一直排队：那台机器的 runner 没连上，指令在中心 `inbox.json` 里等着。
 - 中心日志：`journalctl --user -u fleet-registry`。
 

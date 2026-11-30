@@ -49,7 +49,7 @@ Every machine (the hub's own included):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh -s -- join http://<hub>:6780 \
-  --name dev1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions [--token <token>] [--label net=intranet]
+  --name dev1 --agent claude/claude-opus-5 --mode bypassPermissions [--token <token>] [--label net=intranet]
 ```
 
 Add `--with-paseo` to have this machine's sessions show up in the Paseo app. It installs Paseo from npm into `~/.local/share/fleet/paseo` (needs Node.js 20.11+, leaves global npm alone) and starts its daemon. If TRAE CLI is present it is registered with Paseo too, since Paseo only finds Claude Code, Codex, Cursor and the like by itself. From then on the runner restarts the daemon whenever it is down. To watch from a phone, run the `paseo daemon pair --relay` it prints; that turns on Paseo's own relay, which fleet itself does not need.
@@ -58,16 +58,16 @@ Add `--with-paseo` to have this machine's sessions show up in the Paseo app. It 
 
 A machine that cannot reach the hub, but that the hub can reach over SSH: on the hub, `systemctl --user enable --now fleet-tunnel@<ssh-alias>` (see `systemd/`), then join that machine with `http://127.0.0.1:6780`.
 
-Upgrade the hub first: `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`. Then run `fleet upgrade --all`: each runner switches to the hub's current code and re-execs itself. Running Paseo sessions are unaffected; ACP turns are allowed to finish first. The hub serves its own checkout read-only at `/git/` over git's plain HTTP protocol (token required when one is set), and runners pull only from there. So every machine only ever needs to reach the hub, and always runs the hub's version.
+Upgrade the hub first: `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`. Then run `fleet upgrade --all`: each runner switches to the hub's current code and re-execs itself. Running Paseo sessions are unaffected; ACP turns are allowed to finish first. The hub serves its own checkout read-only at `/git/` over git's plain HTTP protocol (token required when one is set), and runners pull only from there. So every machine only ever needs to reach the hub. ACP turns get up to an hour before they are ended. A machine whose checkout cannot fast-forward (local edits) stays on its version; the reason is only in its `runner.log`. A new machine without GitHub access can install straight from the hub: `FLEET_REPO=http://<hub>:6780/git/ sh install.sh join …` (not when the hub has a token).
 
 ## Agents and backends
 
-An agent is `[backend:]provider/model`, e.g. `traecli/gpt-6.1-sol/high`, `acp:claude/claude-opus-5`, `acp:codex/gpt-6.1-sol[high]`. Without a backend, a machine with Paseo uses `paseo`, otherwise `acp`.
+An agent is `[backend:]provider/model`, e.g. `claude/claude-opus-5`, `acp:codex/<model>/high`, `acp:cursor/<model>`. Without a backend, `fleet join --agent` picks `paseo` when Paseo is installed, otherwise `acp`; `fleet run --agent` keeps the machine's default backend.
 
 - **paseo**: the runner calls the local `paseo` CLI. Sessions also show up in the Paseo app.
 - **acp**: the runner starts the agent itself, one process per turn; session records live in `~/fleet/runner/acp/`. Built in: `traecli` (`traecli acp serve`), `cursor` (`cursor-agent acp`), `claude` (`claude-agent-acp`) and `codex` (`codex-acp`). TRAE CLI and Cursor CLI speak ACP themselves; Claude Code and Codex need `fleet acp-install` (needs npm). Cursor has no never-ask mode: `--mode force` adds its `--force`, otherwise every command waits for approval. Add others in `node.json`, e.g. `"acp": {"gemini": ["gemini", "--experimental-acp"]}`.
 
-Model and permission mode are set from what the agent itself offers: a model name it lists is used as is; for parameterised names (Cursor's `gpt-5.6-sol[context=272k,…]`) a bare `gpt-5.6-sol` picks the one variant that matches; otherwise a trailing `/high` or `[high]` is taken as the reasoning effort. `fleet nodes --json` (`agents`) shows what each machine can run.
+Model and permission mode are set from what the agent itself offers: a model name it lists is used as is; for parameterised names (Cursor's `gpt-5.6-sol[context=272k,…]`) a bare `gpt-5.6-sol` picks the one variant that matches; otherwise a trailing `/high` is split off as the reasoning effort. A model or mode the agent does not take is not an error: it runs with its own default, and the task gets a note saying what did not take (a mode that did not take usually means an approval prompt for every command). `fleet nodes --json` (`agents`) shows what each machine can run.
 
 The hub runs no agent and picks none. Each machine's default comes from its own `fleet join --agent`, and `--agent` on `fleet run` overrides it.
 
@@ -117,19 +117,19 @@ Machines: `FLEET_CONFIG` (default `~/.config/fleet/node.json`), `FLEET_DATA` (de
 ```bash
 FLEET_HOME=/tmp/fleet-hub FLEET_PORT=16795 python3 registry.py &
 export FLEET_CONFIG=/tmp/fleet-t1/node.json FLEET_DATA=/tmp/fleet-t1/data
-./fleet join http://127.0.0.1:16795 --name t1 --agent traecli/gpt-6.1-sol/high --mode bypass_permissions --no-service
+./fleet join http://127.0.0.1:16795 --name t1 --agent acp:claude/claude-opus-5 --mode bypassPermissions --no-service
 ./fleet runner &
 ./fleet run t1 "reply OK" --wait
 ```
 
-`--no-service` installs no cron / launchd entry and leaves skill links alone. There is no test suite; after a change, at least run, follow up and stop a task, and run an approval through ACP (`--mode default` and a write outside the workspace).
+`--no-service` installs no cron / launchd entry and leaves skill links alone; an `acp:` default agent keeps the test away from the machine's own Paseo. There is no test suite; after a change, at least run, follow up and stop a task, and run an approval through ACP (`--mode default` and a write outside the workspace).
 
 ## Hub API (used by runners)
 
 | Endpoint | |
 |---|---|
-| `POST /api/join`, `/api/heartbeat` | join; heartbeat every 2 min (available agents, runner version) |
-| `GET /api/nodes/<name>/inbox?wait=30&ack=<id,…>` | take commands, acknowledging the previous batch: `run` `send` `watch` `stop` `answer` `query` `upgrade` |
+| `POST /api/join`, `/api/heartbeat`, `/api/leave` | join; heartbeat every 2 min (available agents, runner version); leave |
+| `GET /api/nodes/<name>/inbox?wait=30&ack=<id,…>` | take commands, acknowledging the previous batch: `run` `send` `stop` `answer` `query` `upgrade` |
 | `POST /api/tasks/<id>/report` | `status` (running / blocked / done / failed), `session`, `result`, `ask` (pending approval) |
 | `POST /api/replies/<id>` | answer a `query` (sessions / logs / probe) |
 | `GET /git/…` | the hub's own checkout, for upgrades |

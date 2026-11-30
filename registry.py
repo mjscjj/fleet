@@ -11,8 +11,7 @@ runners anything only they can answer (open sessions, a session's log, a probe).
 It also serves the knowledge base: a folder of Markdown files (kb/) every
 agent in the fleet reads and edits through the hub; the console (console/,
 static files, no build step) with the event stream behind it; and its own
-checkout over git's plain HTTP protocol, so machines that cannot reach the
-code's home upgrade from here.
+checkout over git's plain HTTP protocol, which is where every runner upgrades from.
 
 Standard library only. Data lives in $FLEET_HOME (default ~/fleet).
 """
@@ -170,6 +169,8 @@ def merge_report(node, info):
         event("runner", name, text=f"fleet runner {node.get('runner') or '装上了'} → {info['runner']}")
     # What it said last time is replaced, not merged: nothing it stopped saying lingers.
     kept = {key: node[key] for key in ("name", "node_id", "joined_at") if key in node}
+    if "runner" not in info and node.get("runner"):  # `fleet join` reports without one; the runner's next beat does
+        kept["runner"] = node["runner"]
     node.clear()
     node.update({k: v for k, v in info.items() if k not in kept} | kept)
     node["last_seen"] = time.time()
@@ -267,6 +268,15 @@ def task_files():
     return sorted(tasks_dir().glob("*/*.md"), reverse=True)
 
 
+def tasks():
+    """(path, meta) for every task file, newest first; one that cannot be read is skipped."""
+    for path in task_files():
+        try:
+            yield path, read_task(path)
+        except Exception as error:
+            log(f"skipping {path.name}: {error!r}")
+
+
 def find_task(task_id):
     prefix = f"{int(task_id):04d}-"
     for path in task_files():
@@ -340,7 +350,8 @@ def reply_prompt(meta, reply):
 def transfer_prompt(old, note):
     """A task carried over from another one (another machine, or back home): the
     whole record goes along, so the new agent starts where the old one stopped."""
-    parts = [f"[转派自机群任务 #{old['id']}，原来在 {old['to']} 上，状态 {old.get('status')}]"]
+    parts = [f"[转派自机群任务 #{old['id']}，原来在 {old['to']} 上，状态 {old.get('status')}。"
+             f"下面提到的路径和会话都在 {old['to']} 上，不在你这台机器上；要用的文件先确认拿得到。]"]
     if note:
         parts.append(note)
     parts.append(f"## 原任务\n\n{old.get('prompt', '')}")
@@ -471,11 +482,11 @@ def stop_task(task_id):
     meta = read_task(path)
     if meta.get("status") in DONE:
         return meta
-    task_id, round_no = int(meta["id"]), int(meta.get("rounds") or 1)
     with lock:  # same lock as reply, so a follow-up is either withdrawn here or already queued before this stop
-        current = read_task(path)
-        if current.get("status") in DONE:
-            return current
+        meta = read_task(path)  # this round, not the one read before the lock
+        if meta.get("status") in DONE:
+            return meta
+        task_id, round_no = int(meta["id"]), int(meta.get("rounds") or 1)
         known = meta["to"] in load_nodes()
         taken = withdraw(meta["to"], task_id)
         if known and not taken:
@@ -488,7 +499,7 @@ def stop_task(task_id):
             note = "（这台机器已移出机群，没法停掉对方的会话，它可能还在跑）"
         else:
             note = "" if taken or runner_online(meta["to"]) else "（对方现在不在线，它连上中心后会停掉）"
-        stopped = update_task(path, status="stopped", finished=stamp(), result=(current.get("result") or "被叫停") + note, ask="")
+        stopped = update_task(path, status="stopped", finished=stamp(), result=(meta.get("result") or "被叫停") + note, ask="")
     log(f"task #{task_id} stopped{note}")
     event("stopped", meta["to"], task_id, "被叫停" + note)
     return stopped
@@ -559,8 +570,7 @@ def list_tasks(query):
     items = []
     limit = int(query.get("limit", ["50"])[0])
     words = (query.get("q") or [""])[0].lower()
-    for path in task_files():
-        meta = read_task(path)
+    for path, meta in tasks():
         if any(query.get(key) and meta.get(key) != query[key][0] for key in ("to", "status", "batch")):
             continue
         sender = (query.get("from") or [""])[0]
@@ -590,8 +600,7 @@ def task_logs(task_id, tail):
 
 # ---- runners -----------------------------------------------------------------
 #
-# A machine with a runner (it says so in its heartbeat) is never dialled: its
-# runner keeps a long poll open on /api/nodes/<name>/inbox and gets its work
+# No machine is ever dialled: its runner keeps a long poll open on /api/nodes/<name>/inbox and gets its work
 # from a per-machine queue here. Each command has an id and stays queued until
 # the runner acknowledges it on a later poll, so one lost on the way (some links
 # drop an idle connection without telling either end) is sent again; the runner
@@ -625,8 +634,17 @@ def load_inbox():
 
 
 def runner_online(name):
-    # Right after a hub restart nobody has polled yet: give every runner its first window.
-    return time.time() - polled.get(name, STARTED) < RUNNER_GONE
+    return time.time() - polled.get(name, 0) < RUNNER_GONE
+
+
+def give_grace():
+    """Right after a hub restart nobody has polled yet: machines heard from lately get
+    one window to come back; the rest are offline already."""
+    for name, node in load_nodes().items():
+        if STARTED - (node.get("last_seen") or 0) < 150:
+            polled.setdefault(name, STARTED)
+        else:
+            offline_noted.add(name)
 
 
 def enqueue(name, command):
@@ -651,6 +669,7 @@ def withdraw(name, task_id):
 
 
 def take(name, acked, wait):
+    polled[name] = time.time()
     if name in offline_noted:  # outside the queue: event() takes the task lock, which is always taken first
         offline_noted.discard(name)
         event("online", name, text="又来取活了")
@@ -706,8 +725,7 @@ def forget_machine(name, why):
     with queue:
         if inbox.pop(name, None):
             save_inbox()
-    for path in task_files():
-        meta = read_task(path)
+    for path, meta in tasks():
         if meta.get("to") == name and meta.get("status") not in DONE:
             update_task(path, status="failed", finished=stamp(), result=why, ask="")
             event("failed", name, int(meta["id"]), why)
@@ -716,7 +734,7 @@ def forget_machine(name, why):
 def upgrade_node(name):
     node_or_fail(name)
     enqueue(name, {"type": "upgrade"})
-    event("upgrade", name, text="叫它的 fleet runner 拉最新代码并重启")
+    event("upgrade", name, text="叫它的 fleet runner 换成中心这一版代码并重启")
     return {"queued": name, "online": runner_online(name)}
 
 
@@ -805,8 +823,8 @@ class Handler(BaseHTTPRequestHandler):
         return node["name"]
 
     def git_file(self, rel):
-        """This checkout over git's plain HTTP protocol, read-only: machines that
-        cannot reach the code's home (GitHub) upgrade from the hub instead."""
+        """This checkout over git's plain HTTP protocol, read-only: every runner
+        upgrades from here, so a machine runs what the hub runs."""
         root = (HERE / ".git").resolve()
         rel = unquote(rel)
         if not (rel == "HEAD" or rel.startswith(("info/", "objects/"))):
@@ -1003,6 +1021,7 @@ def main():
     TOKEN = os.environ.get("FLEET_TOKEN") or (token_file.read_text().strip() if token_file.exists() else None)
     subprocess.run(["git", "-C", str(HERE), "update-server-info"], capture_output=True)  # for /git/
     load_inbox()
+    give_grace()
     threading.Thread(target=watch_offline, daemon=True).start()
     log(f"fleet registry on :{PORT}, data in {HOME}")
     DualStackServer(("::", PORT), Handler).serve_forever()

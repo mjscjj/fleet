@@ -26,7 +26,7 @@ fleet show <编号> / fleet answer <编号> <选项>   # 卡在审批上时看�
 
 挑机器看 `fleet nodes` 的标签、知识中心和用户说过的话；对方离线就换一台或告诉用户。不派给自己。
 
-换 Agent 时 `--mode` 要一起写，对方默认的免审批模式不会沿用（各家、各后端写法不同，acp 下 TRAE `bypass_permissions`、Claude `bypassPermissions`、Codex `agent-full-access`、Cursor `force`；paseo 下照对方默认 Agent 的写法）；只写 `--mode` 就是用对方的默认 Agent、换个模式。模型名以那台机器 CLI 列出的为准。
+换 Agent 时 `--mode` 要一起写，对方默认的免审批模式不会沿用；`--agent` 不写后端就沿用对方默认的后端（Cursor 要免审批写 `acp:cursor/<模型> --mode force`）。模式名、模型名各家不同，拿不准就不换 Agent，用对方默认的；只写 `--mode` 是默认 Agent 换个模式。
 
 干完默认归档对方新开的 Paseo 会话（追问仍能接上）；用户要留着才加 `--keep`。
 

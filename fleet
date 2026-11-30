@@ -17,7 +17,7 @@
   fleet show ID                    one task: what was asked, the back and forth, the result
   fleet kb [FILE] [--ls] [--put]   knowledge base on the hub: read a file (default README.md),
                                    list files, or replace a file with stdin
-  fleet upgrade [NODE ...|--all]   have runners pull the latest code and restart
+  fleet upgrade [NODE ...|--all]   have runners switch to the hub's code and restart
   fleet runner [--ensure]          the long-running process (cron / launchd keep it going)
   fleet acp-install                install the Claude Code and Codex ACP adapters (needs npm)
 
@@ -29,6 +29,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -174,9 +175,20 @@ def install_service():
 
 
 def start_runner():
-    log = open(DATA / "runner.log", "a")
-    subprocess.Popen([sys.executable, str(HERE / "fleet"), "runner", "--ensure"], stdout=log, stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True, cwd=str(Path.home()))
+    """Start it now. Run from inside another service (an agent in a Paseo session,
+    say), a plain child would share that service's cgroup and be killed whenever
+    the service restarts; with systemd around, the runner gets a unit of its own."""
+    command = [sys.executable, str(HERE / "fleet"), "runner", "--ensure"]
+    log = DATA / "runner.log"
+    if subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0:
+        overrides = [f"--setenv={k}={v}" for k in ("FLEET_CONFIG", "FLEET_DATA") if (v := os.environ.get(k))]
+        shell = f"exec {' '.join(map(shlex.quote, command))} >> {shlex.quote(str(log))} 2>&1"
+        started = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit=fleet-runner-{int(time.time())}",
+                                  *overrides, "/bin/sh", "-c", shell], capture_output=True)
+        if started.returncode == 0:
+            return
+    subprocess.Popen(command, stdout=open(log, "a"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                     start_new_session=True, cwd=str(Path.home()))
 
 
 def remove_service():
@@ -435,7 +447,7 @@ def main():
     p = sub.add_parser("join", help="加入机群（再次执行＝更新配置，没写的项沿用本机现在的）")
     p.add_argument("hub", nargs="?", help="中心地址，如 http://10.0.0.1:6780")
     p.add_argument("--name")
-    p.add_argument("--agent", help="默认 Agent，[后端:]provider/model，如 traecli/gpt-6.1-sol/high、acp:claude/claude-opus-5")
+    p.add_argument("--agent", help="默认 Agent，[后端:]provider/model，如 claude/claude-opus-5、acp:codex/<模型>/high")
     p.add_argument("--mode", help="默认权限模式，如 bypass_permissions、bypassPermissions、agent-full-access")
     p.add_argument("--label", action="append", default=[], help="k=v，可重复")
     p.add_argument("--token", help="中心设了令牌时要填")
@@ -504,7 +516,7 @@ def main():
     p.add_argument("--put", action="store_true", help="用标准输入整篇替换这个文件（不存在就新建）")
     p.set_defaults(func=cmd_kb)
 
-    p = sub.add_parser("upgrade", help="让机器上的 runner 拉最新代码并重启")
+    p = sub.add_parser("upgrade", help="让机器上的 runner 换成中心这一版代码并重启（先升级中心）")
     p.add_argument("nodes", nargs="*")
     p.add_argument("--all", action="store_true", help="所有有 runner 的机器")
     p.set_defaults(func=cmd_upgrade)
