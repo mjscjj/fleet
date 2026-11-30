@@ -616,6 +616,9 @@ def pull_code(config, env):
     if config.get("token"):  # through the environment, so it never shows on a command line
         env = env | {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
                      "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {config['token']}"}
+    # Never through a proxy: git's curl reads http_proxy from the environment even with http.proxy unset
+    # (a Mac with a local proxy had every fetch reset).
+    env = env | {"no_proxy": "*", "NO_PROXY": "*"}
     fetched = subprocess.run(["git", "-c", "http.proxy=", "-C", str(HERE), "fetch", config["hub"].rstrip("/") + "/git/", "HEAD"],
                              capture_output=True, text=True, timeout=180, env=env)
     if fetched.returncode != 0:
