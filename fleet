@@ -6,9 +6,9 @@
                                    installs and starts Paseo, so sessions show up in the Paseo app)
   fleet leave
   fleet nodes                      who is in the fleet, online or not
-  fleet run NODE "task" [--wait]   send a task through the hub (use - to read stdin);
-                                   --keep leaves the new session open, --session ID hands it to one already open,
-                                   --from-task N carries task N's whole record over (transfer / bring it home)
+  fleet run NODE "task" [--wait]   send a task through the hub (use - to read stdin); --agent / --mode pick
+                                   another agent or permission mode, --keep leaves the new session open,
+                                   --session ID hands it to one already open, --from-task N carries task N over
   fleet sessions NODE              sessions open on that machine (to hand work to one of them)
   fleet reply ID "more" [--wait]   carry on the same task with the same agent
   fleet stop ID                    stop a task that is still running
@@ -20,7 +20,6 @@
   fleet upgrade [NODE ...|--all]   have runners pull the latest code and restart
   fleet runner [--ensure]          the long-running process (cron / launchd keep it going)
   fleet acp-install                install the Claude Code and Codex ACP adapters (needs npm)
-  fleet report [--stdout]          send one heartbeat by hand
 
 Standard library only. Config: ~/.config/fleet/node.json. Work dir: ~/fleet/work.
 """
@@ -34,9 +33,7 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from pathlib import Path
 
@@ -44,12 +41,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import runner  # noqa: E402  (next to this file)
-from runner import ADAPTERS, CONFIG, DATA, PATH_HINTS, STATE, format_agent, gather, link_skill, parse_agent, save_json  # noqa: E402
+from runner import ADAPTERS, CONFIG, DATA, PATH_HINTS, STATE, Hub, HubError, format_agent, gather, link_skill, parse_agent, save_json  # noqa: E402
 
 SKILL_DIRS = runner.SKILL_DIRS
-CRON_TAGS = ("# fleet-runner", "# fleet-report")
+CRON_TAG = "# fleet-runner"
 LAUNCHD = Path.home() / "Library" / "LaunchAgents" / "com.fleet.runner.plist"
-OLD_LAUNCHD = Path.home() / "Library" / "LaunchAgents" / "com.fleet.report.plist"
 ADAPTER_PACKAGES = ["@agentclientprotocol/claude-agent-acp", "@agentclientprotocol/codex-acp"]
 PASEO_DIR = Path.home() / ".local" / "share" / "fleet" / "paseo"
 NODE_FOR_PASEO = (20, 11)  # its launcher uses `node --disable-warning`
@@ -72,26 +68,10 @@ def save_config(config):
 
 
 def call_hub(config, method, path, body=None, timeout=20, raw=False):
-    data = body.encode() if raw and body is not None else json.dumps(body).encode() if body is not None else None
-    headers = {"Content-Type": "text/markdown" if raw else "application/json", "X-Fleet-Node": config.get("node_id", "")}
-    if config.get("token"):
-        headers["Authorization"] = f"Bearer {config['token']}"
-    request = urllib.request.Request(config["hub"].rstrip("/") + path, method=method, data=data, headers=headers)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # the hub is never behind a proxy
     try:
-        with opener.open(request, timeout=timeout) as response:
-            content = response.read()
-            if raw and method == "GET":
-                return content.decode()
-            return json.loads(content or b"null")
-    except urllib.error.HTTPError as error:
-        try:
-            message = json.loads(error.read()).get("error")
-        except Exception:
-            message = str(error)
-        fail(message)
-    except OSError as error:
-        fail(f"连不上中心 {config['hub']}：{error}")
+        return Hub(config).call(method, path, body, timeout, raw)
+    except HubError as error:
+        fail(str(error))
 
 
 def find_paseo():
@@ -174,11 +154,8 @@ def install_service():
     and the runner is started right away too."""
     DATA.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
-        for plist in (OLD_LAUNCHD, LAUNCHD):
-            if plist.exists():
-                subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
-        if OLD_LAUNCHD.exists():
-            OLD_LAUNCHD.unlink()
+        if LAUNCHD.exists():
+            subprocess.run(["launchctl", "unload", str(LAUNCHD)], capture_output=True)
         stop_runner()
         LAUNCHD.parent.mkdir(parents=True, exist_ok=True)
         LAUNCHD.write_text(launchd_plist())
@@ -190,8 +167,8 @@ def install_service():
     if not has_cron():
         start_runner()
         return "已启动，但这台机器没有 cron，runner 退出或重启后不会自己回来（自己配个开机自启：fleet runner --ensure）"
-    lines = [line for line in crontab() if not any(tag in line for tag in CRON_TAGS)]
-    crontab(lines + [f"*/2 * * * * {env_prefix}{command} {CRON_TAGS[0]}"])
+    lines = [line for line in crontab() if CRON_TAG not in line]
+    crontab(lines + [f"*/2 * * * * {env_prefix}{command} {CRON_TAG}"])
     start_runner()
     return "cron 每 2 分钟确认在跑"
 
@@ -204,12 +181,11 @@ def start_runner():
 
 def remove_service():
     if sys.platform == "darwin":
-        for plist in (OLD_LAUNCHD, LAUNCHD):
-            if plist.exists():
-                subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
-                plist.unlink()
+        if LAUNCHD.exists():
+            subprocess.run(["launchctl", "unload", str(LAUNCHD)], capture_output=True)
+            LAUNCHD.unlink()
     elif has_cron():
-        crontab([line for line in crontab() if not any(tag in line for tag in CRON_TAGS)])
+        crontab([line for line in crontab() if CRON_TAG not in line])
     stop_runner()
 
 
@@ -248,8 +224,8 @@ def cmd_join(args):
     else:
         agent = dict(old.get("agent") or {}) | ({"mode": args.mode} if args.mode else {})
         agent.setdefault("backend", "paseo" if paseo else "acp")
-    if not (name and hub and agent.get("provider")):
-        fail("第一次加入要写全：fleet join <中心地址> --name <名字> --agent <provider/model>")
+    if not agent.get("provider"):
+        fail("第一次加入要写 --agent <provider/model>")
     config = {key: value for key, value in old.items() if key in ("acp", "paseo_managed")} | {
         "node_id": old.get("node_id") if old.get("name") == name else uuid.uuid4().hex,
         "name": name,
@@ -257,8 +233,9 @@ def cmd_join(args):
         "agent": agent,
         "labels": dict(label.split("=", 1) for label in args.label) if args.label else old.get("labels", {}),
         "paseo": paseo,
-        "path": old.get("path") or PATH_HINTS,
     }
+    if old.get("path") and old["path"] != PATH_HINTS:  # only a machine's own choice; the default lives in the code
+        config["path"] = old["path"]
     if args.token or old.get("token"):
         config["token"] = args.token or old["token"]
     if args.with_paseo:
@@ -296,15 +273,6 @@ def cmd_runner(args):
     runner.main(ensure=args.ensure)
 
 
-def cmd_report(args):
-    config = load_config()
-    info = gather(config)
-    if args.stdout:
-        print(json.dumps(info, ensure_ascii=False))
-        return
-    call_hub(config, "POST", "/api/heartbeat", {"node_id": config["node_id"], "info": info})
-
-
 def cmd_nodes(args):
     config = load_config()
     nodes = call_hub(config, "GET", "/api/nodes")
@@ -315,9 +283,8 @@ def cmd_nodes(args):
         agent = n.get("agent") or {}
         me = " ← 本机" if n["name"] == config["name"] else ""
         state = "在线" if n.get("online") else "离线"
-        way = "runner" if n.get("runner_online") else "runner 断"
         labels = " ".join(f"{k}={v}" for k, v in (n.get("labels") or {}).items())
-        print(f"{n['name']:<10} {state}  {format_agent(agent).split(' (')[0]:<34} {way:<8} 在跑 {n.get('running', 0)}  {labels}{me}")
+        print(f"{n['name']:<10} {state}  {format_agent(agent).split(' (')[0]:<34} 在跑 {n.get('running', 0)}  {labels}{me}")
 
 
 def cmd_run(args):
@@ -326,9 +293,7 @@ def cmd_run(args):
     if not prompt.strip() and not args.from_task:
         fail("任务内容是空的")
     task = {"from": sender(config, args.sender), "to": args.node, "prompt": prompt, "title": args.title}
-    if args.agent:
-        task["agent"] = parse_agent(args.agent, args.mode)
-    for key in ("cwd", "session", "from_task"):
+    for key in ("agent", "mode", "cwd", "session", "from_task"):
         if getattr(args, key):
             task[key] = getattr(args, key)
     if args.keep:
@@ -342,8 +307,9 @@ def cmd_run(args):
 
 def cmd_sessions(args):
     config = load_config()
-    for a in call_hub(config, "GET", f"/api/nodes/{args.node}/agents", timeout=120):
-        print(f"{a['id'][:8]}  {a.get('status') or '':<8} {a.get('provider') or '':<28} {a.get('name') or ''}  {a.get('cwd') or ''}")
+    for a in call_hub(config, "GET", f"/api/nodes/{args.node}/sessions", timeout=120):
+        kind = f"{a.get('backend') or '?'}:{a.get('provider') or ''}"
+        print(f"{a['id'][:8]}  {a.get('status') or '':<8} {kind:<28} {a.get('name') or ''}  {a.get('cwd') or ''}")
 
 
 def cmd_reply(args):
@@ -484,10 +450,6 @@ def main():
     p.add_argument("--ensure", action="store_true", help="已经在跑就直接退出")
     p.set_defaults(func=cmd_runner)
 
-    p = sub.add_parser("report", help="手动上报一次心跳")
-    p.add_argument("--stdout", action="store_true", help="只打印要上报的内容")
-    p.set_defaults(func=cmd_report)
-
     p = sub.add_parser("nodes", help="机器列表")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_nodes)
@@ -496,12 +458,12 @@ def main():
     p.add_argument("node")
     p.add_argument("prompt", nargs="?", default="", help="任务内容；写 - 从标准输入读；--from-task 时可以只写补充说明")
     p.add_argument("--title")
-    p.add_argument("--agent", help="不用对方的默认 Agent 时指定，[后端:]provider/model")
-    p.add_argument("--mode")
+    p.add_argument("--agent", help="不用对方的默认 Agent 时指定，[后端:]provider/model；换了 Agent 要一起写 --mode")
+    p.add_argument("--mode", help="权限模式；只写这个就是用对方的默认 Agent、换个模式（Cursor 免审批写 force）")
     p.add_argument("--cwd", help="对方机器上的工作目录，默认 ~/fleet/work")
     p.add_argument("--from", dest="sender", help="记录里的派活人，默认本机名")
     p.add_argument("--wait", action="store_true", help="等到干完再返回")
-    p.add_argument("--keep", action="store_true", help="干完不关对方的会话（默认归档；用户明确要求才用）")
+    p.add_argument("--keep", action="store_true", help="干完不归档对方新开的 Paseo 会话")
     p.add_argument("--session", help="不新开会话，交给对方机器上已有的这个会话（id 或前缀，见 fleet sessions）；它在跑就等它这一轮结束再发，干完不归档")
     p.add_argument("--from-task", type=int, help="转派：把任务 N 的原文、往来和最新结果一起带过去，在这台机器上接着干")
     p.set_defaults(func=cmd_run)

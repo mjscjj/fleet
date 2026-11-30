@@ -72,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
 
 **连不到中心、但中心连得到的机器**（比如一台公网机器）：中心配好免密 SSH 和别名，然后 `ln -sf ~/.local/fleet/systemd/fleet-tunnel@.service ~/.config/systemd/user/ && systemctl --user enable --now fleet-tunnel@<别名>`，那台机器用 `http://127.0.0.1:6780` 加入。
 
-**升级**：中心 `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`；各机器 `fleet upgrade --all`（runner 自己 `git pull` 并原地重启，已经在跑的 Paseo 会话不受影响，自己开的 ACP 会话等这一轮干完再重启）。拉不到 GitHub 的机器会自动改从中心拉：中心在 `/git/` 用 git 的普通 HTTP 协议提供它自己这份代码（只读，设了令牌就要令牌）。所以每台机器只需要连得到中心。
+**升级**：先升级中心：`git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`。再 `fleet upgrade --all`，各台 runner 会换成中心现在这份代码并原地重启：已经在跑的 Paseo 会话不受影响，自己开的 ACP 会话等这一轮干完再重启。中心在 `/git/` 用 git 的普通 HTTP 协议提供它自己这份代码（只读，设了令牌就要令牌），runner 只从这里拉。所以每台机器只需要连得到中心，跑的也一定是中心那一版。
 
 ## Agent 和后端
 
@@ -90,6 +90,7 @@ Agent 写成 `[后端:]provider/model`，比如 `traecli/gpt-6.1-sol/high`、`ac
 ```
 fleet nodes                               有哪些机器、在不在线、默认 Agent、在跑几个
 fleet run <机器> "任务" [--wait]            派活（- 从标准输入读）；--agent / --mode / --cwd / --keep
+                                          换 Agent 要一起写 --mode；只写 --mode 就是默认 Agent 换个模式
 fleet run <机器> - --session <会话>         交给那台机器上已经开着的会话（fleet sessions <机器> 列出来挑）
 fleet run <机器> "接着做什么" --from-task N   转派：把任务 N 的原文、往来、最新结果带到这台机器接着干
 fleet reply <编号> "追问" [--wait]           同一个会话接着干
@@ -158,9 +159,9 @@ runner 用的：
 
 | 接口 | 说明 |
 |---|---|
-| `GET /api/nodes`、`POST /api/nodes/<名>/probe\|remove\|upgrade`、`GET /api/nodes/<名>/agents` | 机器列表、测连通、移出、升级、现查开着的会话 |
+| `GET /api/nodes`、`POST /api/nodes/<名>/probe\|remove\|upgrade`、`GET /api/nodes/<名>/sessions` | 机器列表、测连通、移出、升级、现查开着的会话 |
 | `GET /api/tasks?to=&from=&status=&batch=&q=&limit=`、`GET /api/tasks/<编号>` | 任务列表、单个任务（含原文 `text`） |
-| `POST /api/tasks` | 派活：`to`（名字或名字列表）、`prompt`、`title`、`agent`、`cwd`、`keep`、`session`、`from_task`、`from` |
+| `POST /api/tasks` | 派活：`to`（名字或名字列表）、`prompt`、`title`、`agent`（`[后端:]provider/model`）、`mode`、`cwd`、`keep`、`session`、`from_task`、`from` |
 | `POST /api/tasks/<编号>/reply\|stop\|answer`、`GET /api/tasks/<编号>/logs?tail=` | 追问、叫停、回答审批（`request`、`option`）、执行过程 |
 | `GET /api/kb`、`GET\|PUT /api/kb/<文件>` | 知识中心 |
 | `GET /api/events`、`/api/meta`、`/api/help` | 事件流水、中心信息、后台说明 |

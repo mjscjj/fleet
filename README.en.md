@@ -58,7 +58,7 @@ Add `--with-paseo` to have this machine's sessions show up in the Paseo app. It 
 
 A machine that cannot reach the hub, but that the hub can reach over SSH: on the hub, `systemctl --user enable --now fleet-tunnel@<ssh-alias>` (see `systemd/`), then join that machine with `http://127.0.0.1:6780`.
 
-Upgrade: on the hub `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`; then `fleet upgrade --all`. Each runner pulls and re-execs itself. Running Paseo sessions are unaffected; ACP turns are allowed to finish first. A machine that cannot reach GitHub pulls from the hub instead, which serves its own checkout read-only at `/git/` over git's plain HTTP protocol (token required when one is set). So every machine only ever needs to reach the hub.
+Upgrade the hub first: `git -C ~/.local/fleet pull && systemctl --user restart fleet-registry`. Then run `fleet upgrade --all`: each runner switches to the hub's current code and re-execs itself. Running Paseo sessions are unaffected; ACP turns are allowed to finish first. The hub serves its own checkout read-only at `/git/` over git's plain HTTP protocol (token required when one is set), and runners pull only from there. So every machine only ever needs to reach the hub, and always runs the hub's version.
 
 ## Agents and backends
 
@@ -76,6 +76,7 @@ The hub runs no agent and picks none. Each machine's default comes from its own 
 ```
 fleet nodes                                machines, online or not, default agent, running sessions
 fleet run <machine> "task" [--wait]        hand out work (- reads stdin); --agent / --mode / --cwd / --keep
+                                           with --agent give --mode too; --mode alone changes the default agent's mode
 fleet run <machine> - --session <id>       hand it to a session already open there (see fleet sessions <machine>)
 fleet run <machine> "next" --from-task N   transfer: carry task N's prompt, history and result over
 fleet reply <id> "more" [--wait]           continue in the same session

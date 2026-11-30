@@ -53,9 +53,6 @@ const STATUS = {
 };
 const STATUS_ORDER = ['running', 'blocked', 'failed', 'done', 'stopped', 'queued'];
 const DONE = new Set(['done', 'failed', 'stopped']);
-const VIA = { runner: '主动连', 'runner-off': 'runner 断' };
-// 每台机器的 runner 自己来中心取活；最近 90 秒没来就是断了。
-const way = (n) => (n.runner_online ? 'runner' : 'runner-off');
 const EVENT = {
   join: '加入', leave: '离开', removed: '移出', online: '上线', offline: '离线', ip: 'IP 变化', via: '连法变化',
   queued: '派活', running: '开干', blocked: '等审批', done: '完成', failed: '失败', stopped: '叫停',
@@ -203,7 +200,6 @@ function Tip({ k }) {
 const Status = ({ s }) => html`<span class=${'st st-' + s}><i></i>${STATUS[s] || s}</span>`;
 const Dot = ({ on }) => html`<i class=${'dot ' + (on ? 'dot-on' : 'dot-off')}></i>`;
 const Mono = ({ children, title }) => html`<span class="mono" title=${title}>${children}</span>`;
-const Via = ({ via }) => html`<span class=${'via via-' + via}>${VIA[via] || via || '—'}</span>`;
 
 function Panel({ title, tip, count, right, children, flush }) {
   return html`<section class=${'panel' + (flush ? ' panel-flush' : '')}>
@@ -215,14 +211,15 @@ function Panel({ title, tip, count, right, children, flush }) {
   </section>`;
 }
 
+// 在线＝这台机器的 runner 最近来取过活（每次最多等 30 秒就再来）；条是离“算离线”还剩多少。
 function Pulse({ node, meta }) {
-  const age = serverNow() / 1000 - (node.last_seen || 0);
-  const limit = meta?.offline_after || 360;
-  const left = Math.max(0, 1 - age / limit);
-  const tone = !node.online ? 'off' : age < 150 ? 'ok' : 'late';
-  return html`<span class=${'pulse pulse-' + tone} title=${`最近心跳 ${node.last_seen_at || '从未'}；${limit / 60} 分钟没心跳算离线`}>
+  const age = node.polled_ago;
+  const limit = meta?.offline_after || 90;
+  const left = age == null ? 0 : Math.max(0, 1 - age / limit);
+  const tone = !node.online ? 'off' : age != null && age < 45 ? 'ok' : 'late';
+  return html`<span class=${'pulse pulse-' + tone} title=${`runner ${node.runner || '没装'}；${age == null ? '中心重启后还没来过' : age + ' 秒前来取过活'}；${limit} 秒没来算离线`}>
     <span class="pulse-bar"><span style=${{ transform: `scaleX(${left})` }}></span></span>
-    <span class="pulse-age">${node.last_seen ? (node.online ? short(age) : '离线 ' + short(age)) : '从未'}</span>
+    <span class="pulse-age">${age == null ? (node.online ? '—' : '离线') : node.online ? short(age) : '离线 ' + short(age)}</span>
   </span>`;
 }
 
@@ -371,7 +368,6 @@ function NodeTable({ nodes, byNode, meta, compact, selected, act }) {
   return html`<table class="tbl">
     <thead><tr>
       <th>机器</th>
-      <th>连法<${Tip} k="连法" /></th>
       ${!narrow && html`<th>默认 Agent</th>`}
       <th>心跳<${Tip} k="心跳" /></th>
       <th class="num">在跑<${Tip} k="在跑" /></th>
@@ -386,7 +382,6 @@ function NodeTable({ nodes, byNode, meta, compact, selected, act }) {
         const doing = mine.find((t) => !DONE.has(t.status));
         return html`<tr class=${(selected === n.name ? 'sel ' : '') + (n.online ? '' : 'is-off')} onClick=${() => go('/nodes/' + n.name)}>
           <td><span class="node-name"><${Dot} on=${n.online} /><b>${n.name}</b><span class="muted plat">${platform(n)}</span></span></td>
-          <td><${Via} via=${way(n)} /></td>
           ${!narrow && html`<td><${Mono} title=${n.agent?.mode}>${agentText(n.agent)}<//></td>`}
           <td><${Pulse} node=${n} meta=${meta} /></td>
           <td class="num">${n.running || html`<span class="muted">0</span>`}</td>
@@ -446,7 +441,7 @@ function NodeDetail({ node, data, tasks, act }) {
   return html`<aside class="split-detail">
     <header class="detail-h">
       <div class="detail-title">
-        <${Dot} on=${node.online} /><h1>${node.name}</h1><${Via} via=${way(node)} />
+        <${Dot} on=${node.online} /><h1>${node.name}</h1>
         <span class="muted">${node.online ? '在线' : '离线'} · ${node.hostname || ''}</span>
         <span class="grow"></span>
         <a class="btn btn-ghost btn-s" href="#/nodes" aria-label="关闭">✕</a>
@@ -465,7 +460,7 @@ function NodeDetail({ node, data, tasks, act }) {
           : html`连不上：${probe.error}`}
       </div>`}
     </header>
-    <${Tabs} value=${tab} onChange=${setTab} tabs=${[['info', '概况'], ['tasks', '任务', tasks.length], ['agents', '实时 Agent'], ['events', '事件', events.length]]} />
+    <${Tabs} value=${tab} onChange=${setTab} tabs=${[['info', '概况'], ['tasks', '任务', tasks.length], ['sessions', '实时会话'], ['events', '事件', events.length]]} />
     <div class="detail-body">
       ${tab === 'info' && html`
         <div class="hero-row">
@@ -476,20 +471,19 @@ function NodeDetail({ node, data, tasks, act }) {
         <${KV} rows=${[
           ['默认 Agent', html`<${Mono}>${agentText(a)}<//>`, '机器'],
           ['权限模式', a.mode && html`<${Mono}>${a.mode}<//>`],
-          ['连法', html`<${Via} via=${way(node)} /> <span class="mono muted">fleet runner ${node.runner || '没装'} · ${node.runner_online ? (node.polled_ago != null ? `${node.polled_ago} 秒前来取过活` : '连着') : '最近没来取活'}</span>`, '连法'],
+          ['runner', html`<span class="mono muted">${node.runner || '没装'} · ${node.polled_ago != null ? `${node.polled_ago} 秒前来取过活` : node.online ? '中心刚重启，等它来' : '最近没来取活'}</span>`, '心跳'],
           ['可用 Agent', (node.agents || []).length ? node.agents.map((p) => html`<span class="label">${p}</span>`) : html`<span class="muted">没有 runner 上报</span>`, '可用 Agent'],
           ['IP', (node.ips || []).map((ip) => html`<div class="mono">${ip}</div>`)],
           ['平台', node.platform],
           ['主机名', html`<${Mono}>${node.hostname}<//>`],
           ['Paseo 版本', html`<${Mono}>${node.paseo_version}<//>`],
-          ['可用 CLI', (node.providers || []).length ? node.providers.map((p) => html`<span class="label">${p}</span>`) : html`<span class="muted">心跳里没有（Paseo 没报）</span>`],
           ['标签', labels(node.labels)],
           ['工作目录', html`<${Mono}>${node.cwd}<//>`, '工作目录'],
           ['加入时间', node.joined_at && html`<${Mono}>${full(ts(node.joined_at))}<//>`],
           ['最近心跳', node.last_seen && html`<${Mono}>${full(node.last_seen * 1000)}<//>`],
         ]} />`}
       ${tab === 'tasks' && (tasks.length ? tasks.map((t) => html`<${TaskLine} t=${t} showTo=${false} />`) : html`<${Empty}>还没派过活给它。<//>`)}
-      ${tab === 'agents' && html`<${LiveAgents} node=${node} />`}
+      ${tab === 'sessions' && html`<${LiveAgents} node=${node} />`}
       ${tab === 'events' && html`<${EventLines} events=${events} hideNode />`}
     </div>
   </aside>`;
@@ -499,7 +493,7 @@ function LiveAgents({ node }) {
   const [state, setState] = useState({ busy: true });
   const load = async () => {
     setState((s) => ({ ...s, busy: true }));
-    try { setState({ items: await api(`nodes/${node.name}/agents`) }); } catch (e) { setState({ error: e.message }); }
+    try { setState({ items: await api(`nodes/${node.name}/sessions`) }); } catch (e) { setState({ error: e.message }); }
   };
   useEffect(() => { load(); }, [node.name]);
   const items = state.items || [];
@@ -508,7 +502,7 @@ function LiveAgents({ node }) {
   return html`<div>
     <div class="subbar">
       <span class="muted">${state.busy ? '正在问 ' + node.name + '…' : state.error ? '' : `${items.length} 个，在跑 ${items.filter((i) => i.status === 'running').length}`}</span>
-      <${Tip} k="实时 Agent" /><span class="grow"></span>
+      <${Tip} k="实时会话" /><span class="grow"></span>
       <button class="btn btn-s" onClick=${load} disabled=${state.busy}>刷新</button>
     </div>
     ${state.error && html`<div class="probe probe-bad">${state.error}</div>`}
@@ -516,7 +510,7 @@ function LiveAgents({ node }) {
       <tbody>${items.map((a) => html`<tr>
         <td><span class=${'st st-' + (a.status === 'running' ? 'running' : a.status === 'idle' ? 'stopped' : 'failed')}><i></i>${a.status}</span></td>
         <td class="ellip" title=${a.name}>${a.labels?.fleet_task ? html`<a href=${href('/tasks/' + a.labels.fleet_task)}>#${a.labels.fleet_task}</a> ` : ''}${a.name}</td>
-        <td class="mono muted">${a.provider}</td>
+        <td class="mono muted">${a.backend}:${a.provider}</td>
         <td class="mono muted ellip" title=${a.cwd}>${(a.cwd || '').replace(/^\/(home|Users|data00\/home)\/[^/]+/, '~')}</td>
         <td class="muted nowrap">${a.created}</td>
       </tr>`)}</tbody>
@@ -636,7 +630,7 @@ function TaskDetail({ id, brief, data, act, back }) {
     try { await api(`tasks/${id}/answer`, { method: 'POST', body: { request: ask.id, option, from: FROM_CONSOLE } }); toast(`#${id} 已审批`); act.reload(); load(); } catch (e) { toast(e.message, 'bad'); }
   };
   const span = taskSpan(task);
-  const rounds = (task.history.match(/^### 追问/gm) || []).length;
+  const rounds = Number(task.rounds || 1) - 1;
   const send = async () => {
     if (!reply.trim()) return;
     setSending(true);
@@ -671,7 +665,7 @@ function TaskDetail({ id, brief, data, act, back }) {
         ['result', done ? '结果' : '结果（还没完成）'], ['history', '往来', rounds || ''], ['prompt', '任务原文'], ['logs', '过程'], ['raw', '原始记录'],
       ]} />
       <div class="detail-body">
-        ${tab === 'result' && html`<div class="tab-tip"><${Tip} k="结果" /></div>${done || task.result !== '（还没完成）'
+        ${tab === 'result' && html`<div class="tab-tip"><${Tip} k="结果" /></div>${done || task.result
           ? html`<article class="md result" dangerouslySetInnerHTML=${md(task.result)}></article>`
           : html`<${Empty}>${task.to} 还在干，干完后对方 Agent 的最后一条消息会出现在这里。可以先看「过程」。<//>`}`}
         ${tab === 'history' && html`<div class="tab-tip"><${Tip} k="往来" /></div>${task.history ? html`<article class="md" dangerouslySetInnerHTML=${md(task.history)}></article>` : html`<${Empty}>没有追问过。<//>`}`}
@@ -868,7 +862,7 @@ function Dispatch({ draft, data, onClose, reload }) {
     setSession(''); setOpen(null); setOpenError('');
     if (!single || !more) return;
     let live = true;
-    api(`nodes/${single}/agents`).then((items) => live && setOpen(items))
+    api(`nodes/${single}/sessions`).then((items) => live && setOpen(items))
       .catch((e) => { if (live) { setOpen([]); setOpenError(e.message); } });
     return () => { live = false; };
   }, [single, more]);
@@ -884,11 +878,8 @@ function Dispatch({ draft, data, onClose, reload }) {
     if (cwd.trim() && !session) body.cwd = cwd.trim();
     if (keep) body.keep = true;
     if (session && single) body.session = session;
-    if (agent.trim() && !body.session) {
-      const m = /^([a-z]+):(.+)$/.exec(agent.trim());
-      const [provider, ...model] = (m ? m[2] : agent.trim()).split('/');
-      body.agent = { ...(m ? { backend: m[1] } : {}), provider, ...(model.length ? { model: model.join('/') } : {}), ...(mode.trim() ? { mode: mode.trim() } : {}) };
-    }
+    if (agent.trim() && !body.session) body.agent = agent.trim(); // 中心解析 [后端:]provider/model
+    if (mode.trim() && !body.session) body.mode = mode.trim();
     try {
       const made = await api('tasks', { method: 'POST', body });
       toast(made.length > 1 ? `已派给 ${made.length} 台：#${made.map((t) => t.id).join(' #')}` : `#${made[0].id} 已派给 ${made[0].to}`);
@@ -925,7 +916,7 @@ function Dispatch({ draft, data, onClose, reload }) {
       ${more ? html`<div class="field-row">
           <div class="field"><div class="field-h"><label>工作目录</label><${Tip} k="工作目录" /></div><input class="input mono" placeholder=${session ? '用那个会话自己的目录' : '对方机器上的路径，默认 ~/fleet/work'} value=${session ? '' : cwd} disabled=${Boolean(session)} onInput=${(e) => setCwd(e.target.value)} /></div>
           <div class="field"><div class="field-h"><label>换 Agent</label></div><input class="input mono" placeholder=${session ? '用那个会话自己的 Agent' : '[后端:]provider/model，默认用对方的'} value=${session ? '' : agent} disabled=${Boolean(session)} onInput=${(e) => setAgent(e.target.value)} /></div>
-          <div class="field"><div class="field-h"><label>权限模式</label></div><input class="input mono" placeholder="换 Agent 时才用" value=${session ? '' : mode} onInput=${(e) => setMode(e.target.value)} disabled=${Boolean(session) || !agent.trim()} /></div>
+          <div class="field"><div class="field-h"><label>权限模式</label></div><input class="input mono" placeholder="不填用对方的；换了 Agent 要填" value=${session ? '' : mode} onInput=${(e) => setMode(e.target.value)} disabled=${Boolean(session)} /></div>
         </div>
         <div class="field-row">
           <div class="field"><div class="field-h"><label>交给已有会话</label><span class=${openError ? 'bad' : 'muted'}>${openError ? '读不到会话：' + openError.slice(0, 60) : single ? '不选就新开一个' : '只派给一台时才能选'}</span></div>

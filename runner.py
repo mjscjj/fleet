@@ -129,7 +129,7 @@ def shell_env(config):
     launchd start the runner with almost nothing, and the agents need it."""
     if "env" in _env_cache:
         return dict(_env_cache["env"])
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PASEO_")}  # set inside a Paseo session
     shell = os.environ.get("SHELL") or ("/bin/zsh" if sys.platform == "darwin" else "/bin/bash")
     marker = "__FLEET_ENV__"
     try:
@@ -143,8 +143,6 @@ def shell_env(config):
         log(f"login environment not read ({error}); using the runner's own")
     hints = [os.path.expanduser(p) for p in config.get("path", PATH_HINTS)] + [str(ADAPTERS / "node_modules" / ".bin")]
     env["PATH"] = os.pathsep.join(hints + [env.get("PATH", "")])
-    for key in ("PASEO_WORKSPACE_ID", "PASEO_AGENT_ID", "PASEO_AGENT_CWD"):
-        env.pop(key, None)
     _env_cache["env"] = env
     return dict(env)
 
@@ -233,7 +231,7 @@ class PaseoLocal:
         return self.call(["logs", session, "--json", "--tail", str(tail)], timeout=90)
 
     def sessions(self):
-        return self.call(["ls", "-g", "--json"], timeout=60)
+        return [a | {"backend": "paseo"} for a in self.call(["ls", "-g", "--json"], timeout=60)]
 
     def running(self):
         try:
@@ -536,7 +534,7 @@ class AcpLocal:
             task = re.match(r"fleet_task=(\d+)", record.get("label") or "")
             status = "running" if record["id"] in self.live else "error" if self.interrupted(record["id"], record) else record.get("status") or "idle"
             found.append({"id": record["id"], "status": status,
-                          "provider": f"acp:{record.get('provider')}", "name": record.get("title"), "cwd": record.get("cwd"),
+                          "backend": "acp", "provider": record.get("provider"), "name": record.get("title"), "cwd": record.get("cwd"),
                           "created": record.get("created"), "labels": {"fleet_task": task.group(1)} if task else {}})
         return found
 
@@ -570,13 +568,15 @@ class Hub:
         # The hub is on our own network (or through a tunnel); never through a proxy.
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def call(self, method, path, body=None, timeout=20):
-        data = json.dumps(body).encode() if body is not None else None
-        request = urllib.request.Request(self.base + path, method=method, data=data,
-                                         headers=self.headers | {"Content-Type": "application/json"})
+    def call(self, method, path, body=None, timeout=20, raw=False):
+        """JSON in and out; raw=True sends and returns Markdown text (the knowledge base)."""
+        data = (body.encode() if raw else json.dumps(body).encode()) if body is not None else None
+        kind = "text/markdown" if raw else "application/json"
+        request = urllib.request.Request(self.base + path, method=method, data=data, headers=self.headers | {"Content-Type": kind})
         try:
             with self.opener.open(request, timeout=timeout) as response:
-                return json.loads(response.read() or b"null")
+                content = response.read()
+                return content.decode() if raw and method == "GET" else json.loads(content or b"null")
         except urllib.error.HTTPError as error:
             try:
                 message = json.loads(error.read()).get("error")
@@ -600,7 +600,6 @@ def gather(config, backends=None):
         "platform": f"{platform.system()} {platform.machine()}",
         "ips": addresses(),
         "paseo_version": status.get("daemonVersion"),
-        "providers": [p["provider"] for p in status.get("providers", []) if p.get("available")],
         "agent": config.get("agent"),
         "agents": agents,
         **({"runner": VERSION} if backends else {}),  # only the runner itself says it is there
@@ -611,17 +610,13 @@ def gather(config, backends=None):
 
 
 def pull_code(config, env):
-    """git pull from where the code came from; if that cannot be reached (some
-    machines never get to GitHub), from the hub, which serves its own checkout."""
-    result = subprocess.run(["git", "-C", str(HERE), "pull", "--ff-only"], capture_output=True, text=True, timeout=180, env=env)
-    if result.returncode == 0:
-        return result
+    """Take the hub's own checkout (it serves it at /git/): every machine runs what
+    the hub runs, and only ever needs to reach the hub."""
     auth = ["-c", f"http.extraHeader=Authorization: Bearer {config['token']}"] if config.get("token") else []
-    fetched = subprocess.run(["git", *auth, "-C", str(HERE), "fetch", config["hub"].rstrip("/") + "/git/", "HEAD"],
-                             capture_output=True, text=True, timeout=180, env=env | {"no_proxy": "*", "NO_PROXY": "*"})
+    fetched = subprocess.run(["git", "-c", "http.proxy=", *auth, "-C", str(HERE), "fetch", config["hub"].rstrip("/") + "/git/", "HEAD"],
+                             capture_output=True, text=True, timeout=180, env=env)
     if fetched.returncode != 0:
-        result.stderr += "\nfrom the hub: " + fetched.stderr
-        return result
+        return fetched
     return subprocess.run(["git", "-C", str(HERE), "merge", "--ff-only", "FETCH_HEAD"], capture_output=True, text=True, timeout=60, env=env)
 
 
@@ -767,11 +762,9 @@ class Runner:
                 except HubError as error:
                     if error.code in (401, 403):
                         self.reload()
-                    # 404 from a hub that does not hand out work yet: keep the heartbeat going and ask again later.
                     quiet = min(quiet + 1, 6)
-                    if quiet == 1 or error.code not in (404,):
-                        log(f"poll: {error}")
-                    time.sleep(30 if error.code == 404 else 2 * quiet)
+                    log(f"poll: {error}")
+                    time.sleep(2 * quiet)
                     continue
                 acks = []
                 for command in commands or []:
@@ -1028,9 +1021,9 @@ class Runner:
         """Sessions this runner was watching before it restarted."""
         for task, mine in list(self.state["tasks"].items()):
             round_no, session = mine["round"], mine.get("session")
-            if self.stopped(task, round_no) or not mine.get("delivered", True):
-                self.untrack(task, round_no)  # stopped, or its prompt never went in: the hub sends it again if needed
-                if not mine.get("delivered", True) and not self.stopped(task, round_no):
+            if self.stopped(task, round_no) or not mine.get("delivered"):
+                self.untrack(task, round_no)  # stopped, or its prompt never went in
+                if not mine.get("delivered") and not self.stopped(task, round_no):
                     self.report(task, round_no, "failed", session=session,
                                 result="这台机器的 fleet runner 重启时，这一轮还没交给 Agent。请重新派（已经有会话的可以直接追问）。")
             elif session and mine.get("backend") == "paseo":

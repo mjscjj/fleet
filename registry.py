@@ -32,19 +32,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runner import format_agent, parse_agent  # noqa: E402  (one notation for agents, next to this file)
+
 HERE = Path(__file__).resolve().parent
 CONSOLE = HERE / "console"
 HELP = HERE / "docs" / "help.md"
 HOME = Path(os.environ.get("FLEET_HOME", Path.home() / "fleet")).expanduser()
 PORT = int(os.environ.get("FLEET_PORT", "6780"))
-OFFLINE_AFTER = 6 * 60
 DONE = {"done", "failed", "stopped"}
 NO_RESULT = "（还没完成）"
 
 lock = threading.RLock()
-running = set()
 TOKEN = None
 offline_noted = set()
+STARTED = time.time()
 
 
 def now():
@@ -130,19 +132,14 @@ def list_events(query):
 
 
 def watch_offline():
-    """Note a machine going quiet once; its next heartbeat notes it coming back."""
-    with lock:
-        offline_noted.update(n["name"] for n in load_nodes().values()
-                             if time.time() - (n.get("last_seen") or 0) >= OFFLINE_AFTER)
+    """Note a machine going quiet once (its runner stopped asking for work); its next
+    poll notes it coming back."""
     while True:
         time.sleep(30)
-        # Under the lock, so a heartbeat landing meanwhile cannot be reported as offline.
-        with lock:
-            for node in load_nodes().values():
-                quiet = time.time() - (node.get("last_seen") or 0) >= OFFLINE_AFTER
-                if quiet and node["name"] not in offline_noted:
-                    offline_noted.add(node["name"])
-                    event("offline", node["name"], text=f"{OFFLINE_AFTER // 60} 分钟没有心跳")
+        for name in list(load_nodes()):
+            if not runner_online(name) and name not in offline_noted:
+                offline_noted.add(name)
+                event("offline", name, text=f"{RUNNER_GONE} 秒没来取活")
 
 
 # ---- nodes ---------------------------------------------------------------
@@ -165,34 +162,26 @@ def save_nodes(nodes):
 
 
 def merge_report(node, info):
+    """A heartbeat: what the machine says about itself (IPs, agents, runner version)."""
     name = node.get("name")
-    if node.get("last_seen"):
-        if (node.get("ips") or []) != (info.get("ips") or []):
-            event("ip", name, text=f"{', '.join(node.get('ips') or []) or '无'} → {', '.join(info.get('ips') or []) or '无'}")
-        if time.time() - node["last_seen"] >= OFFLINE_AFTER:
-            event("online", name, text="恢复心跳")
-    offline_noted.discard(name)
+    if node.get("last_seen") and (node.get("ips") or []) != (info.get("ips") or []):
+        event("ip", name, text=f"{', '.join(node.get('ips') or []) or '无'} → {', '.join(info.get('ips') or []) or '无'}")
     if info.get("runner") and info["runner"] != node.get("runner"):
         event("runner", name, text=f"fleet runner {node.get('runner') or '装上了'} → {info['runner']}")
-    for key in LEGACY_KEYS:  # how the hub used to dial machines; nothing dials any more
-        node.pop(key, None)
-    for key, value in info.items():
-        if key not in ("node_id", "name", "joined_at") and key not in LEGACY_KEYS:
-            node[key] = value
+    # What it said last time is replaced, not merged: nothing it stopped saying lingers.
+    kept = {key: node[key] for key in ("name", "node_id", "joined_at") if key in node}
+    node.clear()
+    node.update({k: v for k, v in info.items() if k not in kept} | kept)
     node["last_seen"] = time.time()
     return node
 
 
-LEGACY_KEYS = ("via", "endpoint", "pairing_url", "pairing_server", "server_id", "listen")
-
-
 def public_node(node):
     # node_id is the machine's credential for its inbox and reports: only `join` hands it back.
-    view = {k: v for k, v in node.items() if k not in ("role", "ssh", "node_id") + LEGACY_KEYS}
+    view = {k: v for k, v in node.items() if k != "node_id"}
     seen = node.get("last_seen") or 0
-    view["online"] = time.time() - seen < OFFLINE_AFTER
+    view["online"] = runner_online(node["name"])
     view["last_seen_at"] = stamp(datetime.fromtimestamp(seen).astimezone()) if seen else None
-    view["runner_online"] = runner_online(node["name"])
     view["polled_ago"] = int(time.time() - polled[node["name"]]) if node["name"] in polled else None
     return view
 
@@ -210,7 +199,7 @@ def node_or_fail(name):
     return node
 
 
-def node_agents(name):
+def node_sessions(name):
     """What is open on that machine right now, fleet tasks or not."""
     node_or_fail(name)
     return ask(name, "sessions", timeout=90)
@@ -242,17 +231,17 @@ def remove_node(name):
 #
 # ---
 # id / title / from / to / agent / status / created / started / finished / rounds / cwd / session / backend /
-# via / batch / keep / handoff / from_task / ask
+# batch / keep / handoff / from_task / ask
 # ---
 # ## 任务        what was asked first
 # ## 往来        follow-ups and earlier results, oldest first (only after a reply)
 # ## 结果        the latest result
 #
 # session is the id on the target machine's backend (paseo: a Paseo agent; acp: an
-# ACP session the runner keeps); via=runner marks tasks the machine's runner runs.
+# ACP session the runner keeps).
 
 FIELDS = ["id", "title", "from", "to", "agent", "status", "created", "started", "finished", "rounds", "cwd", "session", "backend",
-          "via", "batch", "keep", "handoff", "from_task", "ask", "layout"]
+          "batch", "keep", "handoff", "from_task", "ask", "layout"]
 
 
 def tasks_dir():
@@ -294,24 +283,14 @@ def read_task(path):
         for line in head.split("\n"):
             key, _, value = line.partition(":")
             meta[key.strip()] = value.strip()
-    if meta.get("paseo_agent") and not meta.get("session"):  # written before sessions had backends
-        meta["session"], meta["backend"] = meta["paseo_agent"], meta.get("backend") or "paseo"
-    meta.pop("paseo_agent", None)
     # layout = line counts of 任务 / 往来, so a "## 结果" quoted inside them never splits the file.
-    counts = meta.pop("layout", "").split(",")
-    if len(counts) == 2 and all(c.isdigit() for c in counts):
-        lines, n_task, n_history = body.split("\n"), int(counts[0]), int(counts[1])
-        at = 2 + n_task + 1
-        meta["prompt"] = "\n".join(lines[2:2 + n_task]).strip()
-        meta["history"] = "\n".join(lines[at + 2:at + 2 + n_history]).strip() if n_history else ""
-        at += n_history + 3 if n_history else 0
-        meta["result"] = "\n".join(lines[at + 2:]).strip()
-    else:  # files written before layout existed
-        before, _, result = body.partition("\n## 结果\n")
-        task, _, history = before.partition("\n## 往来\n")
-        meta["prompt"] = task.split("## 任务\n", 1)[-1].strip()
-        meta["history"] = history.strip()
-        meta["result"] = result.strip()
+    n_task, n_history = (int(n) for n in meta.pop("layout").split(","))
+    lines, at = body.split("\n"), 2 + n_task + 1
+    meta["prompt"] = "\n".join(lines[2:2 + n_task]).strip()
+    meta["history"] = "\n".join(lines[at + 2:at + 2 + n_history]).strip() if n_history else ""
+    at += n_history + 3 if n_history else 0
+    result = "\n".join(lines[at + 2:]).strip()
+    meta["result"] = "" if result == NO_RESULT else result  # the placeholder is only for people reading the file
     meta["path"] = str(path)
     return meta
 
@@ -345,35 +324,17 @@ def update_task(path, **changes):
         return meta
 
 
-def parse_agent(text, default_backend=None):
-    """`[backend:]provider[/model...]`, e.g. acp:traecli/gpt-6.1-sol/high."""
-    backend, sep, rest = text.partition(":")
-    if not sep or "/" in backend:
-        backend, rest = default_backend, text
-    provider, _, model = rest.partition("/")
-    return {**({"backend": backend} if backend else {}), "provider": provider, **({"model": model} if model else {})}
+DELIVER = ("干完后，最后一条消息写清楚结果：做了什么、产物在哪（路径或链接）、还有什么没做完。"
+           "派活的一方看不到你的对话，只看得到这一条。")
 
 
-def format_agent(agent):
-    text = agent.get("provider", "") + (f"/{agent['model']}" if agent.get("model") else "")
-    if agent.get("backend"):
-        text = f"{agent['backend']}:{text}"
-    return text + (f" ({agent['mode']})" if agent.get("mode") else "")
-
-
-DELIVER = "干完后，最后一条消息写清楚结果：做了什么、产物在哪（路径或链接）、还有什么没做完。这段会原样记进任务记录。"
-
-
-def first_prompt(meta):
-    return f"[机群任务 #{meta['id']}] 来自 {meta['from']}。\n\n{meta['prompt']}\n\n---\n{DELIVER}"
-
-
-def handoff_prompt(meta):
-    return f"[机群任务 #{meta['id']}] 来自 {meta['from']}，交接给你接着干。\n\n{meta['prompt']}\n\n---\n{DELIVER}"
+def task_prompt(meta):
+    handed = "，交接给你接着干" if meta.get("handoff") else ""
+    return f"[机群任务 #{meta['id']}] 来自 {meta['from']}{handed}。\n\n{meta['prompt']}\n\n---\n{DELIVER}"
 
 
 def reply_prompt(meta, reply):
-    return f"[机群任务 #{meta['id']} 追问]\n\n{reply}\n\n---\n干完后最后一条消息照样写清楚结果。"
+    return f"[机群任务 #{meta['id']} 追问]\n\n{reply}\n\n---\n{DELIVER}"
 
 
 def transfer_prompt(old, note):
@@ -385,7 +346,7 @@ def transfer_prompt(old, note):
     parts.append(f"## 原任务\n\n{old.get('prompt', '')}")
     if old.get("history"):
         parts.append(f"## 往来\n\n{old['history']}")
-    if old.get("result") and old["result"] != NO_RESULT:
+    if old.get("result"):
         parts.append(f"## 原来那边的最新结果\n\n{old['result']}")
     return "\n\n".join(parts)
 
@@ -426,21 +387,28 @@ def create_task(data):
     if isinstance(agent, str):
         agent = parse_agent(agent)
     agent = {"backend": (node.get("agent") or {}).get("backend") or "paseo"} | agent
+    if data.get("mode"):
+        agent = agent | {"mode": data["mode"]}
     session = (data.get("session") or "").strip()
     if session:  # hand over to a session already open on that machine
-        matches = [a for a in node_agents(target) if a["id"].startswith(session)]
+        matches = [a for a in node_sessions(target) if a["id"].startswith(session)]
         if len(matches) > 1:
             raise ValueError(f"{target} 上有 {len(matches)} 个会话以 {session} 开头，多写几位")
         found = matches[0] if matches else None
         if not found:
             raise ValueError(f"{target} 上没有会话 {session}，先看 fleet sessions {target}")
         session = found["id"]
-        kind = found.get("provider") or ""
-        agent = parse_agent(kind[4:]) | {"backend": "acp"} if kind.startswith("acp:") else parse_agent(kind) | {"backend": "paseo"}
+        agent = parse_agent(found.get("provider") or "") | {"backend": found.get("backend") or "paseo"}
         data = data | {"cwd": found.get("cwd") or data.get("cwd")}
     task_id = next_id()
     note = (data.get("prompt") or "").strip()
-    title = (data.get("title") or (note.splitlines()[0] if note else f"转派 #{old['id']}：{old['title']}") if old else data.get("title") or prompt.splitlines()[0])[:60]
+    if data.get("title"):
+        title = data["title"]
+    elif old and not note:
+        title = f"转派 #{old['id']}：{old['title']}"
+    else:
+        title = (note or prompt).splitlines()[0]
+    title = title[:60]
     folder = tasks_dir() / now().strftime("%Y-%m-%d")
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{task_id:04d}-{target}-{slug(title)}.md"
@@ -450,7 +418,7 @@ def create_task(data):
         "cwd": data.get("cwd") or node.get("cwd") or "", "prompt": prompt, "batch": data.get("batch") or "",
         # An existing session is not ours to close; a new one is closed when done unless asked to keep it.
         "keep": "yes" if session or data.get("keep") else "", "handoff": "yes" if session else "",
-        "session": session, "backend": agent.get("backend") or "", "via": "runner",
+        "session": session, "backend": agent.get("backend") or "",
         "from_task": old["id"] if old else "",
     }
     with lock:
@@ -459,7 +427,7 @@ def create_task(data):
     event("queued", target, task_id, f"{meta['from']} 派活：{title}" + (f"（转派自 #{old['id']}）" if old else ""))
     enqueue(target, {"type": "run", "task": task_id, "round": 1, "title": f"#{task_id} {title}"[:60], "cwd": meta["cwd"],
                      "agent": agent, "keep": bool(meta["keep"]), "session": session, "wait_idle": bool(session),
-                     "prompt": handoff_prompt(meta) if session else first_prompt(meta)})
+                     "prompt": task_prompt(meta)})
     return read_task(path)
 
 
@@ -479,7 +447,7 @@ def reply_task(task_id, data):
             raise ValueError(f"{meta['to']} 已经不在机群里了")
         rounds = int(meta.get("rounds") or 1)
         earlier = meta.get("history", "")
-        if meta.get("result") and meta["result"] != NO_RESULT:
+        if meta.get("result"):
             earlier += f"\n\n### 第 {rounds} 轮结果\n\n{meta['result']}"
         earlier += f"\n\n### 追问 · {stamp()} · {data.get('from') or 'unknown'}\n\n{prompt}"
         update_task(path, history=earlier.strip(), result="", status="running", finished="", rounds=rounds + 1, ask="")
@@ -504,9 +472,11 @@ def stop_task(task_id):
     if meta.get("status") in DONE:
         return meta
     task_id, round_no = int(meta["id"]), int(meta.get("rounds") or 1)
-    with lock:
-        known = meta["to"] in load_nodes()
     with lock:  # same lock as reply, so a follow-up is either withdrawn here or already queued before this stop
+        current = read_task(path)
+        if current.get("status") in DONE:
+            return current
+        known = meta["to"] in load_nodes()
         taken = withdraw(meta["to"], task_id)
         if known and not taken:
             # A handed-over session's own turn is not ours: the runner stops the session only
@@ -514,14 +484,11 @@ def stop_task(task_id):
             enqueue(meta["to"], {"type": "stop", "task": task_id, "round": round_no, "session": meta.get("session") or "",
                                  "backend": meta.get("backend") or "paseo", "keep": bool(meta.get("keep")),
                                  "ours": not (meta.get("handoff") and not meta.get("started"))})
-    note = ("" if taken or runner_online(meta["to"]) else "（对方现在不在线，它连上中心后会停掉）") if known else \
-        "（这台机器已移出机群，没法停掉对方的会话，它可能还在跑）"
-    with lock:
-        current = read_task(path)
-        if current.get("status") in DONE:
-            return current
-        earlier = meta.get("result") if meta.get("result") != NO_RESULT else ""
-        stopped = update_task(path, status="stopped", finished=stamp(), result=(earlier or "被叫停") + note, ask="")
+        if not known:
+            note = "（这台机器已移出机群，没法停掉对方的会话，它可能还在跑）"
+        else:
+            note = "" if taken or runner_online(meta["to"]) else "（对方现在不在线，它连上中心后会停掉）"
+        stopped = update_task(path, status="stopped", finished=stamp(), result=(current.get("result") or "被叫停") + note, ask="")
     log(f"task #{task_id} stopped{note}")
     event("stopped", meta["to"], task_id, "被叫停" + note)
     return stopped
@@ -584,7 +551,7 @@ def apply_report(task_id, node_name, data):
     elif current and status != before and status in ("running", "blocked") and before in ("running", "blocked"):
         event(status, node_name, int(task_id), "等审批" if status == "blocked" else "审批已处理，继续干")
     if note:
-        event("tidy_failed" if note.startswith("归档失败") else "note", node_name, int(task_id), note[:300])
+        event("note", node_name, int(task_id), note[:300])
     return {"ok": True}
 
 
@@ -619,26 +586,6 @@ def task_logs(task_id, tail):
         return {"items": [], "note": "还没派出去，没有过程"}
     node_or_fail(meta["to"])
     return ask(meta["to"], "logs", {"session": meta["session"], "backend": meta.get("backend") or "paseo", "tail": tail}, timeout=90)
-
-
-def resume():
-    """Runners keep watching their own tasks across a hub restart. A task from
-    before runners (the hub used to watch it) is handed to its machine's runner."""
-    for path in task_files():
-        meta = read_task(path)
-        if meta.get("status") in DONE or meta.get("via") == "runner" or meta.get("to") not in load_nodes():
-            continue
-        update_task(path, via="runner")
-        round_no = int(meta.get("rounds") or 1)
-        if meta.get("session"):
-            enqueue(meta["to"], {"type": "watch", "task": int(meta["id"]), "round": round_no, "session": meta["session"],
-                                 "backend": meta.get("backend") or "paseo", "keep": bool(meta.get("keep"))})
-        else:
-            agent = {"backend": "paseo"} | parse_agent(meta["agent"].split(" (")[0]) if meta.get("agent") else {}
-            mode = re.search(r"\((.+)\)$", meta.get("agent", ""))
-            enqueue(meta["to"], {"type": "run", "task": int(meta["id"]), "round": round_no, "title": f"#{meta['id']} {meta['title']}"[:60],
-                                 "cwd": meta.get("cwd") or "", "agent": agent | ({"mode": mode.group(1)} if mode else {}),
-                                 "keep": bool(meta.get("keep")), "prompt": first_prompt(meta)})
 
 
 # ---- runners -----------------------------------------------------------------
@@ -678,7 +625,8 @@ def load_inbox():
 
 
 def runner_online(name):
-    return time.time() - polled.get(name, 0) < RUNNER_GONE
+    # Right after a hub restart nobody has polled yet: give every runner its first window.
+    return time.time() - polled.get(name, STARTED) < RUNNER_GONE
 
 
 def enqueue(name, command):
@@ -703,6 +651,9 @@ def withdraw(name, task_id):
 
 
 def take(name, acked, wait):
+    if name in offline_noted:  # outside the queue: event() takes the task lock, which is always taken first
+        offline_noted.discard(name)
+        event("online", name, text="又来取活了")
     deadline = time.time() + max(0, min(wait, POLL_MAX))
     with queue:
         polled[name] = time.time()
@@ -798,9 +749,9 @@ def meta_info():
     version = VERSION
     offset = now().utcoffset()
     return {"now": time.time(), "utc_offset": int(offset.total_seconds()) if offset else 0, "version": version,
-            "home": str(HOME), "offline_after": OFFLINE_AFTER,
+            "home": str(HOME), "offline_after": RUNNER_GONE,
             "self": next((n["name"] for n in load_nodes().values() if n.get("hostname") == socket.gethostname()), None),
-            "auth": bool(TOKEN)}
+            }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -905,9 +856,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise PermissionError("只能取自己的活")
             acked = {i for i in (query.get("ack") or [""])[0].split(",") if i}
             return self.send(200, take(match.group(1), acked, float((query.get("wait") or ["30"])[0])))
-        match = re.fullmatch(r"/api/nodes/([^/]+)/agents", url.path)
+        match = re.fullmatch(r"/api/nodes/([^/]+)/sessions", url.path)
         if match:
-            return self.send(200, node_agents(match.group(1)))
+            return self.send(200, node_sessions(match.group(1)))
         match = re.fullmatch(r"/api/tasks/(\d+)/logs", url.path)
         if match:
             return self.send(200, task_logs(match.group(1), int(query.get("tail", ["300"])[0])))
@@ -1052,7 +1003,6 @@ def main():
     TOKEN = os.environ.get("FLEET_TOKEN") or (token_file.read_text().strip() if token_file.exists() else None)
     subprocess.run(["git", "-C", str(HERE), "update-server-info"], capture_output=True)  # for /git/
     load_inbox()
-    resume()
     threading.Thread(target=watch_offline, daemon=True).start()
     log(f"fleet registry on :{PORT}, data in {HOME}")
     DualStackServer(("::", PORT), Handler).serve_forever()

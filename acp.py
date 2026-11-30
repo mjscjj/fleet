@@ -101,24 +101,61 @@ class Connection:
             self.closed.set()
 
     def kill(self):
-        """Kill the agent's whole process group without waiting."""
-        try:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        """Kill the agent and everything it started, without waiting."""
+        signal_all(self.proc.pid, signal.SIGKILL)
         self.closed.set()
 
     def close(self):
+        """End the agent and everything it started. Agents run tool commands in
+        process groups of their own, and an agent ended before it cleans up leaves
+        them running; so the whole tree goes, not just the agent's group."""
         if self.proc.poll() is None:
+            tree = signal_all(self.proc.pid, signal.SIGTERM)
             try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
                 self.proc.wait(5)
-            except (OSError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
+                pass
+            for pid in tree:
                 try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
         self.closed.set()
+
+
+def descendants(pid):
+    """Every process below pid, from `ps` (works on Linux and macOS)."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, todo = [], [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            found.append(child)
+            todo.append(child)
+    return found
+
+
+def signal_all(pid, sig):
+    """Signal pid's process group and every process below it (found before any of
+    them dies, since orphans move to init). Returns the pids below it."""
+    tree = descendants(pid)
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        pass
+    for child in tree:
+        try:
+            os.kill(child, sig)
+        except OSError:
+            pass
+    return tree
 
 
 def initialize(conn):
