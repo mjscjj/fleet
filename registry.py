@@ -362,6 +362,21 @@ def transfer_prompt(old, note):
     return "\n\n".join(parts)
 
 
+# Nobody sits at the other machine to approve anything, so a task runs in the agent's
+# never-ask mode unless the sender names another one, whatever the machine's default is.
+FULL_ACCESS = {
+    "paseo": {"claude": "bypassPermissions", "codex": "full-access", "traecli": "bypass_permissions", "antigravity": "full-access"},
+    "acp": {"claude": "bypassPermissions", "codex": "agent-full-access", "traecli": "bypass_permissions", "cursor": "force"},
+}
+
+
+def full_access(agent, available):
+    if agent.get("provider") == "cursor" and "acp:cursor" in available:  # through Paseo it always asks
+        agent = agent | {"backend": "acp"}
+    mode = FULL_ACCESS.get(agent["backend"], {}).get(agent.get("provider"))
+    return agent | {"mode": mode} if mode else agent
+
+
 def create_tasks(data):
     """`to` may list several machines: one task each, tied by a shared batch."""
     targets = data.get("to")
@@ -398,8 +413,7 @@ def create_task(data):
     if isinstance(agent, str):
         agent = parse_agent(agent)
     agent = {"backend": (node.get("agent") or {}).get("backend") or "paseo"} | agent
-    if data.get("mode"):
-        agent = agent | {"mode": data["mode"]}
+    agent = agent | {"mode": data["mode"]} if data.get("mode") else full_access(agent, node.get("agents") or [])
     session = (data.get("session") or "").strip()
     if session:  # hand over to a session already open on that machine
         matches = [a for a in node_sessions(target) if a["id"].startswith(session)]

@@ -916,7 +916,7 @@ function Dispatch({ draft, data, onClose, reload }) {
       ${more ? html`<div class="field-row">
           <div class="field"><div class="field-h"><label>工作目录</label><${Tip} k="工作目录" /></div><input class="input mono" placeholder=${session ? '用那个会话自己的目录' : '对方机器上的路径，默认 ~/fleet/work'} value=${session ? '' : cwd} disabled=${Boolean(session)} onInput=${(e) => setCwd(e.target.value)} /></div>
           <div class="field"><div class="field-h"><label>换 Agent</label></div><input class="input mono" placeholder=${session ? '用那个会话自己的 Agent' : '[后端:]provider/model，默认用对方的'} value=${session ? '' : agent} disabled=${Boolean(session)} onInput=${(e) => setAgent(e.target.value)} /></div>
-          <div class="field"><div class="field-h"><label>权限模式</label></div><input class="input mono" placeholder="不填用对方的；换了 Agent 要填" value=${session ? '' : mode} onInput=${(e) => setMode(e.target.value)} disabled=${Boolean(session)} /></div>
+          <div class="field"><div class="field-h"><label>权限模式</label></div><input class="input mono" placeholder="不填就是最大权限，不用审批" value=${session ? '' : mode} onInput=${(e) => setMode(e.target.value)} disabled=${Boolean(session)} /></div>
         </div>
         <div class="field-row">
           <div class="field"><div class="field-h"><label>交给已有会话</label><span class=${openError ? 'bad' : 'muted'}>${openError ? '读不到会话：' + openError.slice(0, 60) : single ? '不选就新开一个' : '只派给一台时才能选'}</span></div>

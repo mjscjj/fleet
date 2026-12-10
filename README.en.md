@@ -65,7 +65,9 @@ Upgrade the hub first: `git -C ~/.local/fleet pull && systemctl --user restart f
 An agent is `[backend:]provider/model`, e.g. `claude/claude-opus-5`, `acp:codex/<model>/high`, `acp:cursor/<model>`. Without a backend, `fleet join --agent` picks `paseo` when Paseo is installed, otherwise `acp`; `fleet run --agent` keeps the machine's default backend.
 
 - **paseo**: the runner calls the local `paseo` CLI. Sessions also show up in the Paseo app.
-- **acp**: the runner starts the agent itself, one process per turn; session records live in `~/fleet/runner/acp/`. Built in: `traecli` (`traecli acp serve`), `cursor` (`cursor-agent acp`), `claude` (`claude-agent-acp`) and `codex` (`codex-acp`). TRAE CLI and Cursor CLI speak ACP themselves; Claude Code and Codex need `fleet acp-install` (needs npm). Cursor has no never-ask mode: `--mode force` adds its `--force`, otherwise every command waits for approval. Add others in `node.json`, e.g. `"acp": {"gemini": ["gemini", "--experimental-acp"]}`.
+- **acp**: the runner starts the agent itself, one process per turn; session records live in `~/fleet/runner/acp/`. Built in: `traecli` (`traecli acp serve`), `cursor` (`cursor-agent acp`), `claude` (`claude-agent-acp`) and `codex` (`codex-acp`). TRAE CLI and Cursor CLI speak ACP themselves; Claude Code and Codex need `fleet acp-install` (needs npm). Cursor has no never-ask mode; `force` adds its `--force`. Add others in `node.json`, e.g. `"acp": {"gemini": ["gemini", "--experimental-acp"]}`.
+
+**Tasks run with full access.** Nobody is there to approve anything, so the hub picks each agent's never-ask mode (`FULL_ACCESS` in `registry.py`) whatever the machine's default agent is set to; Cursor always asks through Paseo, so it goes through ACP. Pass `--mode` only to tighten it. Agents not in the table keep the machine's own mode, and a task handed to an open session keeps that session's mode.
 
 Model and permission mode are set from what the agent itself offers: a model name it lists is used as is; for parameterised names (Cursor's `gpt-5.6-sol[context=272k,…]`) a bare `gpt-5.6-sol` picks the one variant that matches; otherwise a trailing `/high` is split off as the reasoning effort. A model or mode the agent does not take is not an error: it runs with its own default, and the task gets a note saying what did not take (a mode that did not take usually means an approval prompt for every command). `fleet nodes --json` (`agents`) shows what each machine can run.
 
@@ -76,7 +78,7 @@ The hub runs no agent and picks none. Each machine's default comes from its own 
 ```
 fleet nodes                                machines, online or not, default agent, running sessions
 fleet run <machine> "task" [--wait]        hand out work (- reads stdin); --agent / --mode / --cwd / --keep
-                                           with --agent give --mode too; --mode alone changes the default agent's mode
+                                           full access by default; give --mode only to tighten it
 fleet run <machine> - --session <id>       hand it to a session already open there (see fleet sessions <machine>)
 fleet run <machine> "next" --from-task N   transfer: carry task N's prompt, history and result over
 fleet reply <id> "more" [--wait]           continue in the same session
@@ -108,7 +110,7 @@ Machines: `FLEET_CONFIG` (default `~/.config/fleet/node.json`), `FLEET_DATA` (de
 - **30-second long polls.** Some networks silently drop connections that stay idle for around five minutes; under 30 seconds was solid. Commands are deleted only once acknowledged, so a dropped one is resent, never lost.
 - **Sessions do not move between machines.** They are tied to paths and environment and differ between CLIs. Handoffs and transfers carry the record and a note into a new session.
 - **One process per ACP turn.** The agent exits when the turn ends and the next turn loads the session again. A runner restart therefore interrupts only a turn in flight, and a follow-up continues it.
-- Approvals: default agents run in never-ask modes, but some tools still ask; Paseo and ACP sessions alike are answered through the hub (`fleet answer`, or the buttons on the task in the console).
+- Approvals: tasks run with full access by default, but some tools still ask; Paseo and ACP sessions alike are answered through the hub (`fleet answer`, or the buttons on the task in the console).
 - ACP session records in `~/fleet/runner/acp/` are never pruned.
 - The hub is a single process with file storage: fine for a personal or small-team fleet of a few to a few dozen machines.
 

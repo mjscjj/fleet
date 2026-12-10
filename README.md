@@ -79,7 +79,9 @@ curl -fsSL https://raw.githubusercontent.com/mjscjj/fleet/master/install.sh | sh
 Agent 写成 `[后端:]provider/model`，比如 `claude/claude-opus-5`、`acp:codex/<模型>/high`、`acp:cursor/<模型>`。`fleet join --agent` 不写后端时，装了 Paseo 的机器用 `paseo`，否则用 `acp`；`fleet run --agent` 不写后端时，沿用那台机器默认 Agent 的后端。
 
 - **paseo**：runner 在本机调 `paseo` 命令开会话，会话在 Paseo App 里也看得到、能接手。provider 和模型名按 `paseo provider models <provider>` 写。
-- **acp**：runner 自己起 ACP Agent，每一轮一个进程，会话记录在 `~/fleet/runner/acp/`。内置四种：`traecli`（`traecli acp serve`）、`cursor`（`cursor-agent acp`）、`claude`（`claude-agent-acp`）、`codex`（`codex-acp`）。TRAE CLI 和 Cursor CLI 自带 ACP，装好登录就能用；Claude Code 和 Codex 要用 `fleet acp-install` 装适配器（要 npm）。Cursor 没有“从不询问”的权限模式，派活时写 `--mode force` 会给它加上 `--force`，否则每条命令都要审批。别的 ACP Agent 在 `node.json` 里加 `"acp": {"gemini": ["gemini", "--experimental-acp"]}`。
+- **acp**：runner 自己起 ACP Agent，每一轮一个进程，会话记录在 `~/fleet/runner/acp/`。内置四种：`traecli`（`traecli acp serve`）、`cursor`（`cursor-agent acp`）、`claude`（`claude-agent-acp`）、`codex`（`codex-acp`）。TRAE CLI 和 Cursor CLI 自带 ACP，装好登录就能用；Claude Code 和 Codex 要用 `fleet acp-install` 装适配器（要 npm）。Cursor 没有“从不询问”的权限模式，`force` 会给它加上 `--force`。别的 ACP Agent 在 `node.json` 里加 `"acp": {"gemini": ["gemini", "--experimental-acp"]}`。
+
+**派出去的活一律用最大权限**：对方机器前没有人批，所以中心按 Agent 自动选它“从不询问”的模式（`registry.py` 的 `FULL_ACCESS`），不管那台机器默认 Agent 设的是什么；Cursor 走 Paseo 每次都会问，所以改走 ACP。想收紧才写 `--mode`。表里没有的 Agent 用那台机器自己设的模式。交给已有会话的活，用那个会话自己的模式。
 
 模型和权限模式用 Agent 自己报的选项设置：模型名在它的模型列表里就直接用；Cursor 这类带参数的模型名（`gpt-5.6-sol[context=272k,…]`）只写前半段，唯一匹配到的那个就用；否则把结尾的 `/high` 拆出来当推理强度。模型或模式对不上时不会报错，Agent 按它自己的默认跑，同时任务里会记一条备注说哪个没设上（模式没设上通常意味着每条命令都要审批）。账号没开通的模型，Agent 会直接回一句提示（Cursor 是 “Check your settings to continue”），换一个就行。每台机器能用哪些 Agent 看 `fleet nodes --json` 里的 `agents`，或后台的「可用 Agent」。
 
@@ -90,7 +92,7 @@ Agent 写成 `[后端:]provider/model`，比如 `claude/claude-opus-5`、`acp:co
 ```
 fleet nodes                               有哪些机器、在不在线、默认 Agent、在跑几个
 fleet run <机器> "任务" [--wait]            派活（- 从标准输入读）；--agent / --mode / --cwd / --keep
-                                          换 Agent 要一起写 --mode；只写 --mode 就是默认 Agent 换个模式
+                                          默认最大权限、不用审批，想收紧才写 --mode
 fleet run <机器> - --session <会话>         交给那台机器上已经开着的会话（fleet sessions <机器> 列出来挑）
 fleet run <机器> "接着做什么" --from-task N   转派：把任务 N 的原文、往来、最新结果带到这台机器接着干
 fleet reply <编号> "追问" [--wait]           同一个会话接着干
@@ -119,7 +121,7 @@ fleet upgrade [机器 ...|--all]             让 runner 升级并重启
 ## 安全
 
 - 中心默认没有登录：能连上端口的人都能派活。不在完全可信的网络里，一定要设令牌。
-- 各机默认 Agent 一般设成免审批模式，派出去的活能在那台机器上做任何事。
+- 派出去的活默认是最大权限，能在那台机器上做任何事。
 - runner 用那台机器用户的登录环境（PATH、代理、API 配置）启动 Agent。
 - 知识中心是明文 Markdown。
 
@@ -175,7 +177,7 @@ runner 的请求带 `X-Fleet-Node: <node_id>`，中心据此认机器，只认�
 - **长轮询 30 秒。** 实测有的网络会悄悄掐断空闲约 5 分钟的连接，两头都不知道；30 秒以内很稳。指令要 runner 确认才删，所以就算被掐也只会重发、不会丢。
 - **会话不跨机器搬。** 会话和路径、环境绑定，不同 CLI 之间也不通用；交接和转派靠把记录和说明带过去开新会话。
 - **ACP 会话每一轮一个进程。** 一轮结束 Agent 就退出，下一轮用会话加载接着干，runner 不用常驻一堆进程；代价是 runner 重启会打断正在跑的那一轮（追问可以接着干）。
-- **审批**：机器默认用免审批模式，一般不会停；真停了（个别工具在最大权限下也会问），Paseo 和 ACP 会话都能在中心统一回答：`fleet answer` 或后台任务里的按钮。
+- **审批**：派出去的活默认最大权限，一般不会停；真停了（个别工具在最大权限下也会问），Paseo 和 ACP 会话都能在中心统一回答：`fleet answer` 或后台任务里的按钮。
 - **ACP 会话记录不会自动清理**，在 `~/fleet/runner/acp/` 里越攒越多，需要时手动删。
 - 中心是单点、单进程，数据都是文件，适合几台到几十台机器的个人或小团队机群。
 

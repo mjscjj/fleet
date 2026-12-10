@@ -18,7 +18,7 @@ description: 机群协作：查看机群里有哪些机器、把活派给别的�
 fleet run <机器> "任务" [--wait]     # 任务长就写 - 从标准输入读；不加 --wait 派出去就继续干别的
 fleet reply <编号> "追问" [--wait]   # 干完后让同一个会话接着干，它记得上下文
 fleet stop <编号>                   # 叫停；对方不在线就等它连上再停
-fleet run <机器> "任务" --agent acp:claude/claude-opus-5 --mode bypassPermissions   # 换 Agent
+fleet run <机器> "任务" --agent acp:claude/claude-opus-5   # 换 Agent
 fleet show <编号> / fleet answer <编号> <选项>   # 卡在审批上时看选项、替它回答；拿不准该不该批就问用户
 ```
 
@@ -26,7 +26,7 @@ fleet show <编号> / fleet answer <编号> <选项>   # 卡在审批上时看�
 
 挑机器看 `fleet nodes` 的标签、知识中心和用户说过的话；对方离线就换一台或告诉用户。不派给自己。
 
-换 Agent 时 `--mode` 要一起写，对方默认的免审批模式不会沿用；`--agent` 不写后端就沿用对方默认的后端（Cursor 要免审批写 `acp:cursor/<模型> --mode force`）。模式名、模型名各家不同，拿不准就不换 Agent，用对方默认的；只写 `--mode` 是默认 Agent 换个模式。
+派出去的活一律是最大权限、不用审批，中心会自动选好模式，不要写 `--mode`（用户明说要收紧时才写，如 `plan`）。`--agent` 不写后端就沿用对方默认的后端。模型名各家不同，拿不准就不换 Agent，用对方默认的。
 
 干完默认归档对方新开的 Paseo 会话（追问仍能接上）；用户要留着才加 `--keep`。
 
