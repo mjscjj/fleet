@@ -266,10 +266,11 @@ class PaseoLocal:
         agents = self.call(["ls", "-g", "--background", "--json"])
         mine = next((a for a in agents if a["id"] == session), None)
         workspace = mine and mine.get("workspaceId")
+        # Archive the session itself every time: after a reply the workspace may still be
+        # archived from the first round, and archiving it again leaves the session out.
+        self.call(["archive", session])
         if workspace and not any(a["workspaceId"] == workspace and a["id"] != session for a in agents):
             self.call(["workspace", "archive", workspace])
-        else:
-            self.call(["archive", session])
         if work_dir and not in_use and not any(w.get("cwd") == work_dir for w in self.call(["workspace", "ls", "--json"])):
             for project in self.call(["project", "ls", "--json"]):
                 if project.get("path") == work_dir:
