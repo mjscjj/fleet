@@ -959,12 +959,13 @@ function App() {
     dispatch: (d) => setDraft(d),
     redo: (t) => api('tasks/' + t.id).then((full) => {
       const node = data.nodes.find((n) => n.name === t.to) || {};
-      const [, agent = '', mode = ''] = (full.agent || '').match(/^(\S+)(?: \((.+)\))?$/) || [];
+      const [, agent = ''] = (full.agent || '').match(/^(\S+)(?: \((.+)\))?$/) || [];
       const own = full.handoff !== 'yes'; // a handed-over session's agent and cwd were the session's, not a choice
       setDraft({
         to: [t.to], prompt: full.prompt, title: t.title,
         cwd: own && full.cwd !== node.cwd ? full.cwd : '',
-        agent: own && agent !== agentText(node.agent) ? agent : '', mode: own && agent !== agentText(node.agent) ? mode : '',
+        // the mode is left out: the old record may hold a mode that asks (tasks from before full access was the default)
+        agent: own && agent !== agentText(node.agent) ? agent : '', mode: '',
         keep: own && full.keep === 'yes',
       });
     }).catch((e) => toast(e.message, 'bad')),

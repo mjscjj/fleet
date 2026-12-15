@@ -214,6 +214,10 @@ class PaseoLocal:
         # Only sent to an idle session, so the default delivery interrupts nothing.
         self.call(["send", session, "--no-wait", "--prompt", prompt], timeout=180)
 
+    def set_mode(self, session, mode):
+        """Switch a session that is already open to `mode` (a task handed to it runs with full access too)."""
+        self.call(["agent", "mode", session, mode], timeout=60)
+
     def stop(self, session):
         self.call(["stop", session])
 
@@ -861,6 +865,11 @@ class Runner:
                     return
                 baseline = len(backend.replies(session))
                 self.track(task, round_no, **entry, session=session, delivered=False, baseline=baseline)
+                if command["type"] == "run" and agent.get("mode") and hasattr(backend, "set_mode"):
+                    try:  # a handed-over session keeps whatever mode it was opened in unless switched here
+                        backend.set_mode(session, agent["mode"])
+                    except Exception as error:
+                        self.report(task, round_no, None, note=f"会话没能切到 {agent['mode']}（{str(error)[:120]}），按它原来的模式跑，可能会停下等审批")
                 backend.send(session, command["prompt"])
                 self.track(task, round_no, **entry, session=session, delivered=True, baseline=baseline)
                 if self.stopped(task, round_no):  # the stop came while the prompt was going in

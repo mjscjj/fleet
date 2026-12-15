@@ -424,6 +424,10 @@ def create_task(data):
             raise ValueError(f"{target} 上没有会话 {session}，先看 fleet sessions {target}")
         session = found["id"]
         agent = parse_agent(found.get("provider") or "") | {"backend": found.get("backend") or "paseo"}
+        # the session may have been opened by hand in a mode that asks (Codex in Paseo starts in auto-review):
+        # the runner switches it to the never-ask mode before handing the work over, unless --mode says otherwise
+        mode = data.get("mode") or FULL_ACCESS.get(agent["backend"], {}).get(agent.get("provider"))
+        agent = agent | ({"mode": mode} if mode else {})
         data = data | {"cwd": found.get("cwd") or data.get("cwd")}
     task_id = next_id()
     note = (data.get("prompt") or "").strip()
