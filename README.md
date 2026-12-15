@@ -81,7 +81,7 @@ Agent 写成 `[后端:]provider/model`，比如 `claude/claude-opus-5`、`acp:co
 - **paseo**：runner 在本机调 `paseo` 命令开会话，会话在 Paseo App 里也看得到、能接手。provider 和模型名按 `paseo provider models <provider>` 写。
 - **acp**：runner 自己起 ACP Agent，每一轮一个进程，会话记录在 `~/fleet/runner/acp/`。内置四种：`traecli`（`traecli acp serve`）、`cursor`（`cursor-agent acp`）、`claude`（`claude-agent-acp`）、`codex`（`codex-acp`）。TRAE CLI 和 Cursor CLI 自带 ACP，装好登录就能用；Claude Code 和 Codex 要用 `fleet acp-install` 装适配器（要 npm）。Cursor 没有“从不询问”的权限模式，`force` 会给它加上 `--force`。别的 ACP Agent 在 `node.json` 里加 `"acp": {"gemini": ["gemini", "--experimental-acp"]}`。
 
-**派出去的活一律用最大权限**：对方机器前没有人批，所以中心按 Agent 自动选它“从不询问”的模式（`registry.py` 的 `FULL_ACCESS`），不管那台机器默认 Agent 设的是什么；Cursor 走 Paseo 每次都会问，所以改走 ACP。想收紧才写 `--mode`。表里没有的 Agent 用那台机器自己设的模式。交给已有会话的活也一样：Paseo 会话交过去之前先切到这个模式（手开的 Codex 会话默认会问）。后台「再派一次」不带旧任务的模式。
+**派出去的活一律用最大权限**：对方机器前没有人批，所以中心按 Agent 自动选它“从不询问”的模式（`registry.py` 的 `FULL_ACCESS`），不管那台机器默认 Agent 设的是什么；Cursor 走 Paseo 每次都会问，所以改走 ACP。想收紧才写 `--mode`。表里没有的 Agent 用那台机器自己设的模式。交给已有会话的活也一样：Paseo 会话交过去之前先切到这个模式（手开的 Codex 会话默认会问）。后台「再派一次」带上旧任务特意设的模式，但不带旧记录里会询问的 `auto`。
 
 模型和权限模式用 Agent 自己报的选项设置：模型名在它的模型列表里就直接用；Cursor 这类带参数的模型名（`gpt-5.6-sol[context=272k,…]`）只写前半段，唯一匹配到的那个就用；否则把结尾的 `/high` 拆出来当推理强度。模型或模式对不上时不会报错，Agent 按它自己的默认跑，同时任务里会记一条备注说哪个没设上（模式没设上通常意味着每条命令都要审批）。账号没开通的模型，Agent 会直接回一句提示（Cursor 是 “Check your settings to continue”），换一个就行。每台机器能用哪些 Agent 看 `fleet nodes --json` 里的 `agents`，或后台的「可用 Agent」。
 
